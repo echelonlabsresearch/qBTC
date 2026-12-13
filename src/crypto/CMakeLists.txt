@@ -7,6 +7,8 @@ add_library(bitcoin_crypto STATIC EXCLUDE_FROM_ALL
   chacha20.cpp
   chacha20poly1305.cpp
   hex_base.cpp
+  mldsa.cpp
+  pqsig.cpp
   hkdf_sha256_32.cpp
   hmac_sha256.cpp
   hmac_sha512.cpp
@@ -23,9 +25,38 @@ add_library(bitcoin_crypto STATIC EXCLUDE_FROM_ALL
   $<$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},Generic>>:../support/lockedpool.cpp>
 )
 
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(PC_LIBOQS QUIET liboqs)
+endif()
+
+find_path(OQS_INCLUDE_DIR
+  NAMES oqs/oqs.h
+  HINTS ${PC_LIBOQS_INCLUDE_DIRS}
+)
+find_library(OQS_LIBRARY
+  NAMES oqs
+  HINTS ${PC_LIBOQS_LIBRARY_DIRS}
+)
+
+include(FindPackageHandleStandardArgs)
+find_package_handle_standard_args(liboqs
+  REQUIRED_VARS OQS_LIBRARY OQS_INCLUDE_DIR
+  VERSION_VAR PC_LIBOQS_VERSION
+)
+
+mark_as_advanced(OQS_LIBRARY OQS_INCLUDE_DIR)
+
+find_package(OpenSSL REQUIRED)
+
+target_include_directories(bitcoin_crypto PUBLIC ${OQS_INCLUDE_DIR})
+
 target_link_libraries(bitcoin_crypto
   PRIVATE
     core_interface
+  PUBLIC
+    ${OQS_LIBRARY}
+    OpenSSL::Crypto
 )
 
 if(HAVE_SSE41)

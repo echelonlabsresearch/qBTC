@@ -82,7 +82,13 @@ public:
         // create initial filter with scripts from all ScriptPubKeyMans
         for (auto spkm : m_wallet.GetAllScriptPubKeyMans()) {
             auto desc_spkm{dynamic_cast<DescriptorScriptPubKeyMan*>(spkm)};
-            assert(desc_spkm != nullptr);
+            if (desc_spkm == nullptr) {
+                // The manager of post-quantum keys: its scripts are a plain set.
+                for (const auto& script_pub_key : spkm->GetScriptPubKeys()) {
+                    m_filter_set.emplace(script_pub_key.begin(), script_pub_key.end());
+                }
+                continue;
+            }
             AddScriptPubKeys(desc_spkm);
             // save each range descriptor's end for possible future filter updates
             if (desc_spkm->IsHDEnabled()) {

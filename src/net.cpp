@@ -14,6 +14,7 @@
 #include <common/args.h>
 #include <common/netif.h>
 #include <compat/compat.h>
+#include <consensus/pqchain.h>
 #include <consensus/consensus.h>
 #include <crypto/common.h>
 #include <crypto/hex_base.h>
@@ -134,6 +135,8 @@ bool fListen = true;
 GlobalMutex g_maplocalhost_mutex;
 std::map<CNetAddr, LocalServiceInfo> mapLocalHost GUARDED_BY(g_maplocalhost_mutex);
 std::string strSubVersion;
+
+unsigned int MaxProtocolMessageLength() { return MAX_PROTOCOL_MESSAGE_LENGTH * GetPQWitnessDiscount(); }
 
 size_t CSerializedNetMsg::GetMemoryUsage() const noexcept
 {
@@ -785,7 +788,7 @@ int V1Transport::readHeader(std::span<const uint8_t> msg_bytes)
     // reject messages larger than MAX_SIZE or MAX_PROTOCOL_MESSAGE_LENGTH
     // NOTE: failing to perform this check previously allowed a malicious peer to make us allocate 32MiB of memory per
     // connection. See https://bitcoincore.org/en/2024/07/03/disclose_receive_buffer_oom.
-    if (hdr.nMessageSize > MAX_SIZE || hdr.nMessageSize > MAX_PROTOCOL_MESSAGE_LENGTH) {
+    if (hdr.nMessageSize > MAX_SIZE || hdr.nMessageSize > MaxProtocolMessageLength()) {
         LogDebug(BCLog::NET, "Header error: Size too large (%s, %u bytes), peer=%d\n", SanitizeString(hdr.GetMessageType()), hdr.nMessageSize, m_node_id);
         return -1;
     }
@@ -1235,9 +1238,9 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
     // - 0x00 byte: indicating long message type encoding
     // - 12 bytes of message type
     // - payload
-    static constexpr size_t MAX_CONTENTS_LEN =
+    static const size_t MAX_CONTENTS_LEN =
         1 + CMessageHeader::MESSAGE_TYPE_SIZE +
-        std::min<size_t>(MAX_SIZE, MAX_PROTOCOL_MESSAGE_LENGTH);
+        std::min<size_t>(MAX_SIZE, MaxProtocolMessageLength());
 
     if (m_recv_buffer.size() == BIP324Cipher::LENGTH_LEN) {
         // Length descriptor received.

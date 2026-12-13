@@ -87,10 +87,10 @@ public:
     CTxMemPoolEntry(const CTransactionRef& tx, CAmount fee,
                     int64_t time, unsigned int entry_height, uint64_t entry_sequence,
                     bool spends_coinbase,
-                    int64_t sigops_cost, LockPoints lp)
+                    int64_t sigops_cost, LockPoints lp, int32_t weight_reduction = 0)
         : tx{tx},
           nFee{fee},
-          nTxWeight{GetTransactionWeight(*tx)},
+          nTxWeight{GetTransactionWeight(*tx) - weight_reduction},
           nUsageSize{RecursiveDynamicUsage(tx)},
           nTime{time},
           entry_sequence{entry_sequence},

@@ -24,6 +24,7 @@ class uint256;
 struct CBlockLocator;
 
 namespace wallet {
+struct PQHDChainState;
 class CMasterKey;
 class CWallet;
 class CWalletTx;
@@ -89,6 +90,11 @@ extern const std::string WALLETDESCRIPTORCKEY;
 extern const std::string WALLETDESCRIPTORKEY;
 extern const std::string WATCHMETA;
 extern const std::string WATCHS;
+extern const std::string PQKEY;
+extern const std::string PQCKEY;
+extern const std::string PQHDMASTER;
+extern const std::string PQHDCHAIN;
+extern const std::string PQHDKEY;
 
 // Keys in this set pertain only to legacy wallets and are removed during migration to descriptors.
 extern const std::unordered_set<std::string> LEGACY_TYPES;
@@ -261,6 +267,16 @@ public:
     bool WriteDescriptorParentCache(const CExtPubKey& xpub, const uint256& desc_id, uint32_t key_exp_index);
     bool WriteDescriptorLastHardenedCache(const CExtPubKey& xpub, const uint256& desc_id, uint32_t key_exp_index);
     bool WriteDescriptorCacheItems(const uint256& desc_id, const DescriptorCache& cache);
+
+    bool WritePQKey(const uint256& pubkey_hash, const std::vector<unsigned char>& pubkey, const std::vector<unsigned char>& seckey);
+    //! Store a post-quantum key whose secret part is encrypted with the wallet's
+    //! master key, replacing its unencrypted record if there is one.
+    bool WriteCryptedPQKey(const uint256& pubkey_hash, const std::vector<unsigned char>& pubkey, const std::vector<unsigned char>& crypted_seckey);
+    bool ErasePQKey(const uint256& pubkey_hash);
+    //! Derivation of post-quantum keys: the master key, the state of each chain, and the key at each index.
+    bool WritePQHDMaster(const CKeyID& master_id);
+    bool WritePQHDChain(const std::pair<uint16_t, uint8_t>& chain, const PQHDChainState& state);
+    bool WritePQHDKey(const std::pair<uint16_t, uint8_t>& chain, uint32_t index, const uint256& pubkey_hash);
 
     bool WriteLockedUTXO(const COutPoint& output);
     bool EraseLockedUTXO(const COutPoint& output);

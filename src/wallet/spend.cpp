@@ -7,7 +7,10 @@
 #include <common/messages.h>
 #include <common/system.h>
 #include <consensus/amount.h>
+#include <consensus/pqchain.h>
 #include <consensus/validation.h>
+#include <crypto/pqsig.h>
+#include <pqkeystore.h>
 #include <interfaces/chain.h>
 #include <node/types.h>
 #include <numeric>
@@ -90,9 +93,40 @@ static std::optional<int64_t> MaxInputWeight(const Descriptor& desc, const std::
     return {};
 }
 
+/** Weight of an input that spends a witness v3 (post-quantum key hash) output.
+ *
+ * These outputs are not described by a descriptor, and their satisfaction has
+ * one fixed shape: a signature and a public key.
+ */
+static std::optional<int64_t> PQKeyHashInputWeight(const CScript& script_pubkey)
+{
+    int version;
+    std::vector<unsigned char> program;
+    if (!script_pubkey.IsWitnessProgram(version, program) || version != 3 || program.size() != WITNESS_V3_PROGRAM_SIZE) return std::nullopt;
+    // Item count, then signature and public key, each with its length prefix.
+    // The two items weigh less where the chain discounts post-quantum witness data.
+    // Their sizes depend on the key's algorithm. For a key that is not known
+    // here, assume the algorithm with the largest spend.
+    pqsig::Sizes sizes{pqsig::GetSizes(pqsig::Algo::SLHDSA_SHA2_128S)};
+    std::vector<unsigned char> pubkey;
+    if (GetPQKeyStore().GetPubKey(uint256{program}, pubkey)) {
+        if (const auto algo{pqsig::AlgoFromPubKeySize(pubkey.size())}) sizes = pqsig::GetSizes(*algo);
+    }
+    const int64_t items{int64_t(GetSizeOfCompactSize(sizes.sig) + sizes.sig) +
+                        int64_t(GetSizeOfCompactSize(sizes.pubkey) + sizes.pubkey)};
+    const int64_t discount{GetPQWitnessDiscount()};
+    const int64_t witness{1 + (items + discount - 1) / discount};
+    // previous txid + previous vout + sequence + empty scriptsig, then the witness.
+    return (32 + 4 + 4 + 1) * WITNESS_SCALE_FACTOR + witness;
+}
+
 int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoint, const SigningProvider* provider, bool can_grind_r, const CCoinControl* coin_control)
 {
     if (!provider) return -1;
+
+    if (const auto weight = PQKeyHashInputWeight(txout.scriptPubKey)) {
+        return static_cast<int>(GetVirtualTransactionSize(*weight, 0, 0));
+    }
 
     if (const auto desc = InferDescriptor(txout.scriptPubKey, *provider)) {
         if (const auto weight = MaxInputWeight(*desc, CTxIn{outpoint}, coin_control, true, can_grind_r)) {
@@ -134,6 +168,8 @@ static std::optional<int64_t> GetSignedTxinWeight(const CWallet* wallet, const C
         return weight.value();
     }
 
+    if (const auto pq_weight = PQKeyHashInputWeight(txo.scriptPubKey)) return pq_weight;
+
     // Otherwise, use the maximum satisfaction size provided by the descriptor.
     std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
     if (desc) return MaxInputWeight(*desc, {txin}, coin_control, tx_is_segwit, can_grind_r);
@@ -149,6 +185,7 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *walle
     // Whether any input spends a witness program. Necessary to run before the next loop over the
     // inputs in order to accurately compute the compactSize length for the witness data per input.
     bool is_segwit = std::any_of(txouts.begin(), txouts.end(), [&](const CTxOut& txo) {
+        if (PQKeyHashInputWeight(txo.scriptPubKey)) return true;
         std::unique_ptr<Descriptor> desc{GetDescriptor(wallet, coin_control, txo.scriptPubKey)};
         if (desc) return IsSegwit(*desc);
         return false;
@@ -247,6 +284,8 @@ static OutputType GetOutputType(TxoutType type, bool is_from_p2sh)
 {
     switch (type) {
         case TxoutType::WITNESS_V1_TAPROOT:
+        case TxoutType::WITNESS_V3_PQ:
+        case TxoutType::WITNESS_V4_PQ_SCRIPT:
             return OutputType::BECH32M;
         case TxoutType::WITNESS_V0_KEYHASH:
         case TxoutType::WITNESS_V0_SCRIPTHASH:
@@ -321,6 +360,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
     AssertLockHeld(wallet.cs_wallet);
 
     CoinsResult result;
+    const bool legacy_spends_disabled{wallet.HaveChain() && wallet.chain().legacySpendsDisabled()};
     // track unconfirmed truc outputs separately if we are tracking trucness
     std::vector<std::pair<OutputType, COutput>> unconfirmed_truc_coins;
     std::unordered_map<Txid, CAmount, SaltedTxidHasher> truc_txid_by_value;
@@ -436,6 +476,11 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
         if (wallet.IsSpent(outpoint))
             continue;
+
+        // After the legacy signature sunset only post-quantum coins can be spent.
+        if (legacy_spends_disabled && !IsPQPhaseAOutput(output.scriptPubKey)) {
+            continue;
+        }
 
         if (!allow_used_addresses && wallet.IsSpentKey(output.scriptPubKey)) {
             continue;
@@ -1134,7 +1179,8 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         // Reserve a new key pair from key pool. If it fails, provide a dummy
         // destination in case we don't need change.
         CTxDestination dest;
-        auto op_dest = reservedest.GetReservedDestination(true);
+        // Once only post-quantum outputs are allowed, change goes to a fresh post-quantum key.
+        auto op_dest = wallet.PQOutputsRequired() ? wallet.GetNewPQDestination(pqsig::Algo::MLDSA65, /*internal=*/true) : reservedest.GetReservedDestination(true);
         if (!op_dest) {
             error = _("Transaction needs a change address, but we can't generate it.") + Untranslated(" ") + util::ErrorString(op_dest);
         } else {
@@ -1421,8 +1467,10 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     CTransactionRef tx = MakeTransactionRef(std::move(txNew));
 
     // Limit size
-    if ((sign && GetTransactionWeight(*tx) > MAX_STANDARD_TX_WEIGHT) ||
-        (!sign && tx_sizes.weight > MAX_STANDARD_TX_WEIGHT))
+    // tx_sizes accounts for the discount on post-quantum witness data, which the
+    // serialized size of the signed transaction does not.
+    if ((sign && GetPQWitnessDiscount() == 1 && GetTransactionWeight(*tx) > MAX_STANDARD_TX_WEIGHT) ||
+        ((!sign || GetPQWitnessDiscount() > 1) && tx_sizes.weight > MAX_STANDARD_TX_WEIGHT))
     {
         return util::Error{_("Transaction too large")};
     }

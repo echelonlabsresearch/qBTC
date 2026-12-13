@@ -4,6 +4,8 @@
 
 #include <chain.h>
 #include <wallet/imports.h>
+
+#include <wallet/pq_scriptpubkeyman.h>
 #include <wallet/scan.h>
 
 #include <cstdint>
@@ -279,6 +281,9 @@ std::vector<ImportResult> ProcessDescriptorsImport(CWallet& wallet,
             response.push_back(import_result);
         }
         wallet.ConnectScriptPubKeyManNotifiers();
+        // An imported HD key may be the one post-quantum keys are derived from: derive
+        // their look-ahead now, so that the rescan below finds coins paid to them.
+        if (rescan) wallet.GetPQScriptPubKeyMan()->TopUp();
         wallet.RefreshAllTXOs();
     }
 

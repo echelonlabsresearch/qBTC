@@ -287,6 +287,14 @@ public:
     //! Check if in IBD.
     virtual bool isInitialBlockDownload() = 0;
 
+    //! Whether outputs of transactions for the next block must be
+    //! post-quantum outputs (BIP 361 phase A).
+    virtual bool pqOutputsRequired() = 0;
+
+    //! Whether ECDSA and Schnorr signatures are rejected in the next block
+    //! (BIP 361 phase B).
+    virtual bool legacySpendsDisabled() = 0;
+
     //! Check if shutdown requested.
     virtual bool shutdownRequested() = 0;
 

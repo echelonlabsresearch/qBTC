@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <map>
 #include <vector>
 
@@ -37,6 +38,7 @@ constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_
 
 enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
+    DEPLOYMENT_WITNESS_V3,
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     // Removing an entry may require bumping MinBIP9WarningHeight.
     MAX_VERSION_BITS_DEPLOYMENTS
@@ -80,6 +82,21 @@ struct BIP9Deployment {
      *  This is useful for integrating the code changes for a new feature
      *  prior to deploying it on some or all networks. */
     static constexpr int64_t NEVER_ACTIVE = -2;
+};
+
+/**
+ * A snapshot of another chain's UTXO set that forms the initial coin set of
+ * this chain. Every coin in it is spendable here under its original locking
+ * script, so balances carry over without a claim step.
+ */
+struct GenesisSnapshot {
+    /** Hash of the source-chain block the snapshot was taken at. */
+    uint256 base_blockhash;
+    /** UTXO set hash at that block, as `gettxoutsetinfo hash_serialized_3`
+     *  reports it on a source-chain node. Anyone can check it independently. */
+    uint256 hash_serialized;
+    /** Network magic of the source chain, as written into the snapshot file. */
+    std::array<uint8_t, 4> source_magic;
 };
 
 /**
@@ -139,6 +156,43 @@ struct Params {
      */
     bool signet_blocks{false};
     std::vector<uint8_t> signet_challenge;
+
+    /** @name Post-quantum chain parameters
+     *  All of these default to "off", which leaves Bitcoin's rules untouched.
+     *  @{ */
+    /** Replay protection. When set, every signature commits to this id (see
+     *  SetSighashForkId in script/interpreter.h). From 1 to 0x7fffff. */
+    std::optional<uint32_t> sighash_fork_id;
+    /** BIP 361 phase A: from this height every new output must be an OP_RETURN
+     *  or a witness program of version 3 or higher. */
+    int PQPhaseAHeight{std::numeric_limits<int>::max()};
+    /** BIP 361 phase B: from this height ECDSA and Schnorr signature checks
+     *  fail, except for inputs covered by a matured rescue commitment. */
+    int PQPhaseBHeight{std::numeric_limits<int>::max()};
+    /** Blocks a rescue commitment output must be buried before it can be spent. */
+    int PQRescueDelay{144};
+    /** From this height a block may prove its work through a parent chain's
+     *  block (merged mining). */
+    int AuxpowStartHeight{std::numeric_limits<int>::max()};
+    /** This chain's id in merged-mining commitments and block versions. */
+    int32_t nAuxpowChainId{0};
+    /** Height of the ASERT anchor block. Blocks above it use the ASERT
+     *  per-block difficulty adjustment. -1 disables ASERT. */
+    int AsertAnchorHeight{-1};
+    /** ASERT half-life in seconds: being this far behind (ahead of) schedule
+     *  halves (doubles) the difficulty. */
+    int64_t nAsertHalfLife{2 * 24 * 60 * 60};
+    /** Added to the block height wherever the height stands for a point in
+     *  the coin's history: the subsidy schedule and height-based lock times.
+     *  A chain starting from a snapshot taken at source height H uses H, so
+     *  that halvings and absolute time locks carry over. */
+    int nHeightOffset{0};
+    /** Factor by which witness data of inputs spending post-quantum outputs is discounted
+     *  when weighing transactions and blocks (1: no discount). */
+    int pq_witness_discount{1};
+    /** The UTXO snapshot the chain starts from, if any. */
+    std::optional<GenesisSnapshot> genesis_snapshot;
+    /** @} */
 
     int DeploymentHeight(BuriedDeployment dep) const
     {

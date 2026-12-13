@@ -69,6 +69,12 @@ inline constexpr int64_t VALIDATION_WEIGHT_PER_SIGOP_PASSED{50};
 // How much weight budget is added to the witness size (Tapscript only, see BIP 342).
 inline constexpr int64_t VALIDATION_WEIGHT_OFFSET{50};
 
+// Validation weight per passing signature check in a post-quantum script
+// (witness v4). Every such check needs at least a 5261-byte witness
+// item, so honest scripts never run out; the budget only stops a script from
+// verifying one signature many times over.
+static constexpr int64_t VALIDATION_WEIGHT_PER_PQ_SIGOP_PASSED{1000};
+
 template <typename T>
 std::vector<unsigned char> ToByteVector(const T& in)
 {

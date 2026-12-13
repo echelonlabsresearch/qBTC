@@ -57,6 +57,7 @@
 namespace kernel {
 static constexpr uint8_t DB_BLOCK_FILES{'f'};
 static constexpr uint8_t DB_BLOCK_INDEX{'b'};
+static constexpr uint8_t DB_AUXPOW{'a'};
 static constexpr uint8_t DB_FLAG{'F'};
 static constexpr uint8_t DB_REINDEX_FLAG{'R'};
 static constexpr uint8_t DB_LAST_BLOCK{'l'};
@@ -89,7 +90,15 @@ bool BlockTreeDB::ReadLastBlockFile(int& nFile)
     return Read(DB_LAST_BLOCK, nFile);
 }
 
-void BlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo)
+std::shared_ptr<const CAuxPow> BlockTreeDB::ReadAuxpow(const uint256& block_hash)
+{
+    auto auxpow{std::make_shared<CAuxPow>()};
+    if (!Read(std::make_pair(DB_AUXPOW, block_hash), *auxpow)) return nullptr;
+    return auxpow;
+}
+
+void BlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo,
+                                 const std::map<uint256, std::shared_ptr<const CAuxPow>>& auxpows)
 {
     CDBBatch batch(*this);
     for (const auto& [file, info] : fileInfo) {
@@ -98,6 +107,9 @@ void BlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockFi
     batch.Write(DB_LAST_BLOCK, nLastFile);
     for (const CBlockIndex* bi : blockinfo) {
         batch.Write(std::make_pair(DB_BLOCK_INDEX, bi->GetBlockHash()), CDiskBlockIndex{bi});
+    }
+    for (const auto& [hash, auxpow] : auxpows) {
+        batch.Write(std::make_pair(DB_AUXPOW, hash), *auxpow);
     }
     WriteBatch(batch, true);
 }
@@ -145,7 +157,9 @@ bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, s
                 pindexNew->nStatus        = diskindex.nStatus;
                 pindexNew->nTx            = diskindex.nTx;
 
-                if (!CheckProofOfWork(pindexNew->GetBlockHash(), pindexNew->nBits, consensusParams)) {
+                // The index does not hold auxiliary proofs of work; those were checked when the header was accepted.
+                const bool auxpow_header{AuxpowHeadersEnabled() && (pindexNew->nVersion & VERSION_AUXPOW)};
+                if (!auxpow_header && !CheckProofOfWork(pindexNew->GetBlockHash(), pindexNew->nBits, consensusParams)) {
                     LogError("%s: CheckProofOfWork failed: %s\n", __func__, pindexNew->ToString());
                     return false;
                 }
@@ -251,6 +265,7 @@ CBlockIndex* BlockManager::AddToBlockIndex(const CBlockHeader& block, CBlockInde
     }
 
     m_dirty_blockindex.insert(pindexNew);
+    if (block.auxpow) m_dirty_auxpow.emplace(block.GetHash(), block.auxpow);
 
     return pindexNew;
 }
@@ -542,7 +557,22 @@ void BlockManager::WriteBlockIndexDB()
         m_dirty_blockindex.erase(it++);
     }
     int max_blockfile{this->MaxBlockfileNum()};
-    m_block_tree_db->WriteBatchSync(vFiles, max_blockfile, vBlocks);
+    m_block_tree_db->WriteBatchSync(vFiles, max_blockfile, vBlocks, m_dirty_auxpow);
+    m_dirty_auxpow.clear();
+}
+
+CBlockHeader BlockManager::GetFullBlockHeader(const CBlockIndex& index) const
+{
+    AssertLockHeld(::cs_main);
+    CBlockHeader header{index.GetBlockHeader()};
+    if (!AuxpowHeadersEnabled() || !header.IsAuxpow()) return header;
+    if (const auto it{m_dirty_auxpow.find(index.GetBlockHash())}; it != m_dirty_auxpow.end()) {
+        header.auxpow = it->second;
+    } else {
+        header.auxpow = m_block_tree_db->ReadAuxpow(index.GetBlockHash());
+    }
+    if (!header.auxpow) LogError("Missing auxiliary proof of work for block %s", index.GetBlockHash().ToString());
+    return header;
 }
 
 bool BlockManager::LoadBlockIndexDB(const std::optional<uint256>& snapshot_blockhash)
@@ -1068,7 +1098,7 @@ bool BlockManager::ReadBlock(CBlock& block, const FlatFilePos& pos, const std::o
     const auto block_hash{block.GetHash()};
 
     // Check the header
-    if (!CheckProofOfWork(block_hash, block.nBits, GetConsensus())) {
+    if (!CheckHeaderProofOfWork(block, GetConsensus())) {
         LogError("Errors in block header at %s while reading block", pos.ToString());
         return false;
     }

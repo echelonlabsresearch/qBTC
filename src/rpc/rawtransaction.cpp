@@ -10,6 +10,7 @@
 #include <common/types.h>
 #include <consensus/amount.h>
 #include <core_io.h>
+#include <crypto/pqsig.h>
 #include <crypto/common.h>
 #include <crypto/hex_base.h>
 #include <hash.h>
@@ -191,7 +192,7 @@ PartiallySignedTransaction ProcessPSBT(const std::string& psbt_string, const std
             // If there are still missing utxos, add them if they were found in the utxo set
             if (!input.non_witness_utxo) {
                 const Coin& coin = coins.at(input.GetOutPoint());
-                if (!coin.out.IsNull() && IsSegWitOutput(provider, coin.out.scriptPubKey)) {
+                if (!coin.out.IsNull() && (GetSighashForkId() || IsSegWitOutput(provider, coin.out.scriptPubKey))) {
                     input.witness_utxo = coin.out;
                 }
             }
@@ -533,6 +534,8 @@ static RPCMethod decodescript()
         case TxoutType::SCRIPTHASH:
         case TxoutType::WITNESS_UNKNOWN:
         case TxoutType::WITNESS_V1_TAPROOT:
+        case TxoutType::WITNESS_V3_PQ:
+        case TxoutType::WITNESS_V4_PQ_SCRIPT:
         case TxoutType::ANCHOR:
             // Should not be wrapped
             return false;
@@ -576,6 +579,8 @@ static RPCMethod decodescript()
             case TxoutType::WITNESS_V0_KEYHASH:
             case TxoutType::WITNESS_V0_SCRIPTHASH:
             case TxoutType::WITNESS_V1_TAPROOT:
+            case TxoutType::WITNESS_V3_PQ:
+            case TxoutType::WITNESS_V4_PQ_SCRIPT:
             case TxoutType::ANCHOR:
                 // Should not be wrapped
                 return false;
@@ -966,6 +971,14 @@ const RPCResult& DecodePSBTInputs()
                 {RPCResult::Type::OBJ_DYN, "unknown", /*optional=*/ true, "The unknown input fields",
                 {
                     {RPCResult::Type::STR_HEX, "key", "(key-value pair) An unknown key-value pair"},
+                }},
+                {RPCResult::Type::OBJ_DYN, "pq_pubkeys", /*optional=*/true, "The post-quantum public keys known for this input",
+                {
+                    {RPCResult::Type::STR, "hash", "The signature algorithm of the public key with this SHA256 hash"},
+                }},
+                {RPCResult::Type::ARR, "pq_signatures", /*optional=*/true, "The post-quantum keys that have signed this input",
+                {
+                    {RPCResult::Type::STR_HEX, "hash", "The SHA256 hash of the public key"},
                 }},
                 {RPCResult::Type::ARR, "proprietary", /*optional=*/true, "The input proprietary map",
                 {
@@ -1456,6 +1469,20 @@ static RPCMethod decodepsbt()
         }
 
         // Proprietary
+        // Post-quantum public keys and signatures (also listed under "proprietary")
+        if (const auto pq_pubkeys{GetPSBTPQField(input, PSBT_IN_PQ_PUBKEY)}; !pq_pubkeys.empty()) {
+            UniValue keys(UniValue::VOBJ);
+            for (const auto& [hash, pubkey] : pq_pubkeys) {
+                keys.pushKV(HexStr(hash), pqsig::Name(*Assert(pqsig::AlgoFromPubKeySize(pubkey.size()))));
+            }
+            in.pushKV("pq_pubkeys", std::move(keys));
+        }
+        if (const auto pq_sigs{GetPSBTPQField(input, PSBT_IN_PQ_SIG)}; !pq_sigs.empty()) {
+            UniValue sigs(UniValue::VARR);
+            for (const auto& [hash, _] : pq_sigs) sigs.push_back(HexStr(hash));
+            in.pushKV("pq_signatures", std::move(sigs));
+        }
+
         if (!input.m_proprietary.empty()) {
             UniValue proprietary(UniValue::VARR);
             for (const auto& entry : input.m_proprietary) {

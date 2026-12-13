@@ -783,6 +783,20 @@ public:
     {
         return chainman().IsInitialBlockDownload();
     }
+    bool pqOutputsRequired() override
+    {
+        // Without chain state there is no height for the rule to apply at.
+        if (!m_node.chainman) return false;
+        LOCK(::cs_main);
+        return chainman().ActiveChain().Height() + 1 >= chainman().GetConsensus().PQPhaseAHeight;
+    }
+    bool legacySpendsDisabled() override
+    {
+        // Without chain state there is no height for the rule to apply at.
+        if (!m_node.chainman) return false;
+        LOCK(::cs_main);
+        return chainman().ActiveChain().Height() + 1 >= chainman().GetConsensus().PQPhaseBHeight;
+    }
     bool shutdownRequested() override { return ShutdownRequested(m_node); }
     void initMessage(const std::string& message) override { ::uiInterface.InitMessage(message); }
     void initWarning(const bilingual_str& message) override { InitWarning(message); }

@@ -2,6 +2,14 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <optional>
+#include <functional>
+#include <map>
+#include <util/result.h>
+#include <consensus/amount.h>
+#include <streams.h>
+#include <hash.h>
+#include <node/utxo_snapshot.h>
 #include <node/chainstate.h>
 
 #include <arith_uint256.h>
@@ -31,6 +39,122 @@ using kernel::CacheSizes;
 namespace node {
 // Complete initialization of chainstates after the initial call has been made
 // to ChainstateManager::InitializeChainstate().
+/** Number of coins written to the database per batch while loading starting balances. */
+static constexpr size_t GENESIS_SNAPSHOT_BATCH_COINS{100'000};
+
+/**
+ * Read all coins of a UTXO snapshot file, positioned after its metadata, and
+ * return the hash that commits to them. The hash is the one dumptxoutset and
+ * gettxoutsetinfo report (hash_serialized_3), so it covers every outpoint,
+ * amount and script as well as the height and coinbase flag each coin has on
+ * the chain the snapshot was taken from.
+ */
+static util::Result<uint256> ReadGenesisSnapshotCoins(AutoFile& file, uint64_t coins_count, const util::SignalInterrupt& interrupt, const std::function<void(const COutPoint&, const Coin&)>& on_coin)
+{
+    HashWriter hasher;
+    uint64_t coins_left{coins_count};
+    std::optional<Txid> prev_txid;
+    try {
+        while (coins_left > 0) {
+            Txid txid;
+            file >> txid;
+            // The hash is only reproducible for the canonical order.
+            if (prev_txid && !(*prev_txid < txid)) return util::Error{Untranslated("snapshot transactions are not in order")};
+            prev_txid = txid;
+            const uint64_t coins_per_txid{ReadCompactSize(file)};
+            if (coins_per_txid == 0 || coins_per_txid > coins_left) return util::Error{Untranslated("snapshot coin count does not match its contents")};
+            std::map<uint32_t, Coin> outputs;
+            for (uint64_t i{0}; i < coins_per_txid; ++i) {
+                const uint64_t n{ReadCompactSize(file)};
+                Coin coin;
+                file >> coin;
+                if (n >= std::numeric_limits<uint32_t>::max() || coin.IsSpent() || !MoneyRange(coin.out.nValue)) return util::Error{Untranslated("snapshot contains an invalid coin")};
+                if (!outputs.emplace(static_cast<uint32_t>(n), std::move(coin)).second) return util::Error{Untranslated("snapshot contains a coin twice")};
+            }
+            for (const auto& [n, coin] : outputs) {
+                const COutPoint outpoint{txid, n};
+                hasher << outpoint << static_cast<uint32_t>((coin.nHeight << 1) + coin.fCoinBase) << coin.out;
+                on_coin(outpoint, coin);
+            }
+            coins_left -= coins_per_txid;
+            if (interrupt) return util::Error{Untranslated("interrupted")};
+        }
+    } catch (const std::ios_base::failure&) {
+        return util::Error{Untranslated("snapshot is truncated or malformed")};
+    }
+    try {
+        std::byte left_over;
+        file >> left_over;
+        return util::Error{Untranslated("snapshot has data after its last coin")};
+    } catch (const std::ios_base::failure&) {
+        // Expected: the file ends here.
+    }
+    return hasher.GetHash();
+}
+
+/**
+ * Load the chain's starting balances: the unspent outputs of the parent chain
+ * at the block the chain parameters name. The file is trusted for nothing. It
+ * is read once to check that it hashes to the committed value before anything
+ * is written, and hashed again while writing.
+ *
+ * Coins enter this chain as ordinary outputs of height 0. Their age on the
+ * parent chain is not carried over.
+ */
+static util::Result<void> LoadGenesisSnapshot(ChainstateManager& chainman, CCoinsViewDB& coins_db, const Consensus::GenesisSnapshot& snapshot, const fs::path& path)
+{
+    // Check an opened snapshot file's metadata and return its number of coins.
+    const auto read_metadata{[&](AutoFile& file) -> util::Result<uint64_t> {
+        if (file.IsNull()) return util::Error{Untranslated(strprintf("cannot open %s", fs::PathToString(path)))};
+        SnapshotMetadata metadata{snapshot.source_magic};
+        try {
+            file >> metadata;
+        } catch (const std::ios_base::failure& e) {
+            return util::Error{Untranslated(strprintf("cannot read snapshot metadata: %s", e.what()))};
+        }
+        if (metadata.m_base_blockhash != snapshot.base_blockhash) {
+            return util::Error{Untranslated(strprintf("snapshot is of block %s, but this chain starts from block %s", metadata.m_base_blockhash.ToString(), snapshot.base_blockhash.ToString()))};
+        }
+        return metadata.m_coins_count;
+    }};
+
+    LogInfo("Verifying starting balances in %s", fs::PathToString(path));
+    {
+        AutoFile file{fsbridge::fopen(path, "rb")};
+        const auto coins_count{read_metadata(file)};
+        if (!coins_count) return util::Error{util::ErrorString(coins_count)};
+        const auto hash{ReadGenesisSnapshotCoins(file, *coins_count, chainman.m_interrupt, [](const COutPoint&, const Coin&) {})};
+        if (!hash) return util::Error{util::ErrorString(hash)};
+        if (*hash != snapshot.hash_serialized) {
+            return util::Error{Untranslated(strprintf("snapshot hash is %s, but this chain commits to %s", hash->ToString(), snapshot.hash_serialized.ToString()))};
+        }
+    }
+
+    AutoFile file{fsbridge::fopen(path, "rb")};
+    const auto maybe_coins_count{read_metadata(file)};
+    if (!maybe_coins_count) return util::Error{util::ErrorString(maybe_coins_count)};
+    const uint64_t coins_count{*maybe_coins_count};
+    LogInfo("Loading %d coins as starting balances", coins_count);
+    std::vector<std::pair<COutPoint, Coin>> batch;
+    batch.reserve(GENESIS_SNAPSHOT_BATCH_COINS);
+    uint64_t loaded{0};
+    const auto hash{ReadGenesisSnapshotCoins(file, coins_count, chainman.m_interrupt, [&](const COutPoint& outpoint, const Coin& coin) {
+        batch.emplace_back(outpoint, Coin{coin.out, /*nHeightIn=*/0, /*fCoinBaseIn=*/false});
+        if (batch.size() == GENESIS_SNAPSHOT_BATCH_COINS) {
+            coins_db.WriteGenesisCoins(batch);
+            batch.clear();
+        }
+        if (++loaded % 10'000'000 == 0) LogInfo("Loaded %d of %d coins", loaded, coins_count);
+    })};
+    if (!hash) return util::Error{util::ErrorString(hash)};
+    // The file must not have changed since it was verified.
+    if (*hash != snapshot.hash_serialized) return util::Error{Untranslated("snapshot changed while it was being loaded")};
+    coins_db.WriteGenesisCoins(batch);
+    coins_db.SetGenesisSnapshot(snapshot.hash_serialized);
+    LogInfo("Starting balances loaded: %d coins from block %s", coins_count, snapshot.base_blockhash.ToString());
+    return {};
+}
+
 static ChainstateLoadResult CompleteChainstateInitialization(
     ChainstateManager& chainman,
     const ChainstateLoadOptions& options) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
@@ -116,6 +240,24 @@ static ChainstateLoadResult CompleteChainstateInitialization(
         // The on-disk coinsdb is now in a good state, create the cache
         chainstate->InitCoinsCache(chainman.m_total_coinstip_cache * init_cache_fraction);
         assert(chainstate->CanFlushToDisk());
+
+        if (const auto& snapshot{chainman.GetConsensus().genesis_snapshot}) {
+            const auto loaded{chainstate->CoinsDB().GetGenesisSnapshot()};
+            if (loaded && *loaded != snapshot->hash_serialized) {
+                return {ChainstateLoadStatus::FAILURE, Untranslated("The chainstate database was built from different starting balances than this chain's. Please restart with -reindex-chainstate.")};
+            }
+            if (!loaded) {
+                if (!is_coinsview_empty(*chainstate)) {
+                    return {ChainstateLoadStatus::FAILURE, Untranslated("The chainstate database was built without this chain's starting balances. Please restart with -reindex-chainstate.")};
+                }
+                if (options.genesis_snapshot_file.empty()) {
+                    return {ChainstateLoadStatus::FAILURE, Untranslated(strprintf("This chain starts from the balances of block %s of its parent chain. Pass the UTXO snapshot of that block (made with dumptxoutset) with -pqsnapshotfile=<file>; it is needed once, to build the chainstate database.", snapshot->base_blockhash.ToString()))};
+                }
+                if (auto result{LoadGenesisSnapshot(chainman, chainstate->CoinsDB(), *snapshot, options.genesis_snapshot_file)}; !result) {
+                    return {ChainstateLoadStatus::FAILURE, Untranslated("Loading the starting balances failed: ") + util::ErrorString(result)};
+                }
+            }
+        }
 
         if (!is_coinsview_empty(*chainstate)) {
             // LoadChainTip initializes the chain based on CoinsTip()'s best block

@@ -855,6 +855,9 @@ def spenders_taproot_active():
     for p2sh in [False, True]:
         for witver in range(1, 17):
             for witlen in [20, 31, 32, 33]:
+                if not p2sh and witver in (3, 4) and witlen == 32:
+                    # Defined on this chain: the post-quantum outputs, tested in feature_pq*.py.
+                    continue
                 def mutate(spk):
                     prog = spk[2:]
                     assert_equal(len(prog), 32)

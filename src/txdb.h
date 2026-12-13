@@ -50,6 +50,14 @@ public:
     std::optional<Coin> PeekCoin(const COutPoint& outpoint) const override;
     bool HaveCoin(const COutPoint& outpoint) const override;
     uint256 GetBestBlock() const override;
+    //! Hash of the UTXO snapshot whose coins were loaded as this chain's
+    //! starting balances, if that has been completed.
+    std::optional<uint256> GetGenesisSnapshot() const;
+    //! Record that the snapshot with this hash is completely loaded.
+    void SetGenesisSnapshot(const uint256& hash_serialized);
+    //! Write coins of the starting balances, bypassing the cache. Only for
+    //! use before the genesis block is connected.
+    void WriteGenesisCoins(const std::vector<std::pair<COutPoint, Coin>>& coins);
     std::vector<uint256> GetHeadBlocks() const override;
     void BatchWrite(CoinsViewCacheCursor& cursor, const uint256& block_hash) override;
     //! Get a cursor to iterate over the whole state.

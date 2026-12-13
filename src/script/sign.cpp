@@ -9,7 +9,10 @@
 #include <coins.h>
 #include <consensus/amount.h>
 #include <hash.h>
+#include <crypto/mldsa.h>
 #include <key.h>
+#include <crypto/sha256.h>
+#include <pqkeystore.h>
 #include <musig.h>
 #include <policy/policy.h>
 #include <prevector.h>
@@ -63,16 +66,20 @@ bool MutableTransactionSignatureCreator::CreateSig(const SigningProvider& provid
     if (sigversion == SigVersion::WITNESS_V0 && !key.IsCompressed())
         return false;
 
-    // Signing without known amount does not work in witness scripts.
-    if (sigversion == SigVersion::WITNESS_V0 && !MoneyRange(amount)) return false;
+    const bool fork_id_chain{GetSighashForkId().has_value()};
+
+    // Signing without known amount does not work in witness scripts, nor on a
+    // replay-protected chain, where every ECDSA sighash commits to the amount.
+    if ((sigversion == SigVersion::WITNESS_V0 || fork_id_chain) && !MoneyRange(amount)) return false;
 
     // BASE/WITNESS_V0 signatures don't support explicit SIGHASH_DEFAULT, use SIGHASH_ALL instead.
-    const int hashtype = m_options.sighash_type == SIGHASH_DEFAULT ? SIGHASH_ALL : m_options.sighash_type;
+    int hashtype = m_options.sighash_type == SIGHASH_DEFAULT ? SIGHASH_ALL : m_options.sighash_type;
 
     // If an input is signed with SIGHASH_SINGLE but there is no output at the same index, the
     // signature commits to no output at all. Which means such a signature stays valid if the
     // output is swapped, which is a footgun. So don't produce it.
     if ((hashtype & SIGHASH_OUTPUT_MASK) == SIGHASH_SINGLE && nIn >= m_txto.vout.size()) return false;
+    if (fork_id_chain) hashtype |= SIGHASH_FORKID;
 
     uint256 hash = SignatureHash(scriptCode, m_txto, nIn, hashtype, amount, sigversion, m_txdata);
     if (!key.Sign(hash, vchSig))
@@ -117,6 +124,38 @@ bool MutableTransactionSignatureCreator::CreateSchnorrSig(const SigningProvider&
     // Use uint256{} as aux_rnd for now.
     if (!key.SignSchnorr(*hash, sig, merkle_root, {})) return false;
     if (m_options.sighash_type) sig.push_back(m_options.sighash_type);
+    return true;
+}
+
+bool MutableTransactionSignatureCreator::CreatePQSig(const SigningProvider& provider, std::vector<unsigned char>& sig, const uint256& pubkey_hash, SigVersion sigversion, const uint256* script_hash) const
+{
+    assert(sigversion == SigVersion::WITNESS_V3 || sigversion == SigVersion::PQ_SCRIPT);
+    assert((sigversion == SigVersion::PQ_SCRIPT) == (script_hash != nullptr));
+
+    PQKeyStore& store = GetPQKeyStore();
+    PQKeyStore::PQKeyPair kp;
+    if (!store.GetKey(pubkey_hash, kp)) return false;
+
+    if (!m_txdata || !m_txdata->m_bip341_taproot_ready || !m_txdata->m_spent_outputs_ready) return false;
+
+    ScriptExecutionData execdata;
+    execdata.m_annex_init = true;
+    execdata.m_annex_present = false;
+    if (script_hash) {
+        execdata.m_tapleaf_hash = *script_hash;
+        execdata.m_tapleaf_hash_init = true;
+        // Signing scripts that use OP_CODESEPARATOR is not supported.
+        execdata.m_codeseparator_pos = 0xFFFFFFFF;
+        execdata.m_codeseparator_pos_init = true;
+    }
+
+    uint256 hash;
+    if (!SignatureHashPQ(hash, execdata, m_txto, nIn, m_options.sighash_type, sigversion, *m_txdata, MissingDataBehavior::FAIL)) return false;
+
+    std::span<const unsigned char> msg(hash.begin(), hash.size());
+    if (!pqsig::Sign(kp.pubkey, kp.seckey, msg, sig)) return false;
+
+    if (m_options.sighash_type) sig.push_back(static_cast<unsigned char>(m_options.sighash_type));
     return true;
 }
 
@@ -640,6 +679,8 @@ static bool SignTaproot(const SigningProvider& provider, const BaseSignatureCrea
     return false;
 }
 
+static bool GetPQSig(const SigningProvider& provider, const BaseSignatureCreator& creator, SignatureData& sigdata, const uint256& pubkey_hash, SigVersion sigversion, const uint256* script_hash, std::vector<unsigned char>& pubkey, std::vector<unsigned char>& sig);
+
 /**
  * Sign scriptPubKey using signature made with creator.
  * Signatures are returned in scriptSigRet (or returns false if scriptPubKey can't be signed),
@@ -660,7 +701,16 @@ static bool SignStep(const SigningProvider& provider, const BaseSignatureCreator
     case TxoutType::NONSTANDARD:
     case TxoutType::NULL_DATA:
     case TxoutType::WITNESS_UNKNOWN:
+    case TxoutType::WITNESS_V4_PQ_SCRIPT:
+        // Assembled by ProduceSignature, which has the script.
         return false;
+    case TxoutType::WITNESS_V3_PQ: {
+        std::vector<unsigned char> pq_pubkey;
+        if (!GetPQSig(provider, creator, sigdata, uint256(vSolutions[0]), SigVersion::WITNESS_V3, nullptr, pq_pubkey, sig)) return false;
+        ret.push_back(std::move(sig));
+        ret.push_back(std::move(pq_pubkey));
+        return true;
+    }
     case TxoutType::PUBKEY:
         if (!CreateSig(creator, sigdata, provider, sig, CPubKey(vSolutions[0]), scriptPubKey, sigversion)) return false;
         ret.push_back(std::move(sig));
@@ -747,6 +797,118 @@ static CScript PushAll(const std::vector<valtype>& values)
     return result;
 }
 
+std::optional<PQScriptKeys> ParsePQScriptKeys(const CScript& script)
+{
+    PQScriptKeys keys;
+    std::vector<std::pair<opcodetype, std::vector<unsigned char>>> ops;
+    opcodetype opcode;
+    std::vector<unsigned char> data;
+    for (CScript::const_iterator pc{script.begin()}; pc < script.end();) {
+        if (!script.GetOp(pc, opcode, data)) return std::nullopt;
+        ops.emplace_back(opcode, data);
+    }
+    for (size_t i = 0; i + 1 < ops.size(); ++i) {
+        const opcodetype next{ops[i + 1].first};
+        if (ops[i].second.size() == 32 && (next == OP_CHECKSIG || next == OP_CHECKSIGVERIFY || next == OP_CHECKSIGADD)) {
+            keys.hashes.emplace_back(ops[i].second);
+        }
+    }
+    keys.required = keys.hashes.size();
+    // <h1> CHECKSIG <h2> CHECKSIGADD ... <k> NUMEQUAL
+    if (ops.size() >= 2 && ops.back().first == OP_NUMEQUAL && ops[ops.size() - 2].first >= OP_1 && ops[ops.size() - 2].first <= OP_16) {
+        keys.required = std::min<size_t>(keys.required, CScript::DecodeOP_N(ops[ops.size() - 2].first));
+    }
+    return keys;
+}
+
+/** Whether a signature for a post-quantum key is valid for the input being signed. */
+static bool CheckPQSig(const BaseSignatureCreator& creator, SigVersion sigversion, const uint256* script_hash, std::span<const unsigned char> pubkey, std::span<const unsigned char> sig)
+{
+    // As in MutableTransactionSignatureCreator::CreatePQSig.
+    ScriptExecutionData execdata;
+    execdata.m_annex_init = true;
+    execdata.m_annex_present = false;
+    if (script_hash) {
+        execdata.m_tapleaf_hash = *script_hash;
+        execdata.m_tapleaf_hash_init = true;
+        execdata.m_codeseparator_pos = 0xFFFFFFFF;
+        execdata.m_codeseparator_pos_init = true;
+    }
+    return creator.Checker().CheckPQSignature(sig, pubkey, sigversion, execdata);
+}
+
+/**
+ * The public key and signature for a post-quantum key hash: taken from sigdata if
+ * they are there, and otherwise from the node's key store, if the provider speaks
+ * for the key. What is found is recorded in sigdata, so a public key is kept when
+ * no signature can be made. A signature in sigdata that is not valid is removed
+ * from it, and is replaced if the key can sign.
+ */
+static bool GetPQSig(const SigningProvider& provider, const BaseSignatureCreator& creator, SignatureData& sigdata, const uint256& pubkey_hash, SigVersion sigversion, const uint256* script_hash, std::vector<unsigned char>& pubkey, std::vector<unsigned char>& sig)
+{
+    const bool known{provider.HavePQKey(pubkey_hash)};
+    const bool may_sign{provider.CanSignPQKey(pubkey_hash)};
+
+    if (const auto it{sigdata.pq_pubkeys.find(pubkey_hash)}; it != sigdata.pq_pubkeys.end()) {
+        pubkey = it->second;
+    } else if (known && GetPQKeyStore().GetPubKey(pubkey_hash, pubkey)) {
+        sigdata.pq_pubkeys.emplace(pubkey_hash, pubkey);
+    } else {
+        return false;
+    }
+
+    if (const auto it{sigdata.pq_sigs.find(pubkey_hash)}; it != sigdata.pq_sigs.end()) {
+        if (CheckPQSig(creator, sigversion, script_hash, pubkey, it->second)) {
+            sig = it->second;
+            return true;
+        }
+        sigdata.pq_sigs.erase(it);
+    }
+    if (!may_sign || !creator.CreatePQSig(provider, sig, pubkey_hash, sigversion, script_hash)) return false;
+    sigdata.pq_sigs.emplace(pubkey_hash, sig);
+    return true;
+}
+
+/**
+ * Build the witness of a post-quantum script (witness v4) spend: one item per key in
+ * reverse script order, holding the public key and its signature or nothing, then
+ * the script. Every key that can sign does, so that signers can be combined; the
+ * witness uses as many signatures as the script requires, in script order.
+ */
+static bool SignPQScript(const SigningProvider& provider, const BaseSignatureCreator& creator, const CScript& script_pubkey, SignatureData& sigdata, std::vector<valtype>& result)
+{
+    result.clear();
+    int version;
+    std::vector<unsigned char> program;
+    if (!script_pubkey.IsWitnessProgram(version, program) || program.size() != 32) return false;
+
+    const CScript& script{sigdata.witness_script};
+    uint256 script_hash;
+    CSHA256().Write(script.data(), script.size()).Finalize(script_hash.begin());
+    if (script.empty() || script_hash != uint256(program)) {
+        sigdata.missing_witness_script = uint256(program);
+        return false;
+    }
+    const auto keys{ParsePQScriptKeys(script)};
+    if (!keys || keys->hashes.empty()) return false;
+
+    std::vector<valtype> items(keys->hashes.size());
+    size_t have{0};
+    for (size_t k = 0; k < keys->hashes.size(); ++k) {
+        std::vector<unsigned char> pubkey, sig;
+        if (!GetPQSig(provider, creator, sigdata, keys->hashes[k], SigVersion::PQ_SCRIPT, &script_hash, pubkey, sig)) continue;
+        if (have >= keys->required) continue;
+        valtype& item{items[keys->hashes.size() - 1 - k]};
+        item = std::move(pubkey);
+        item.insert(item.end(), sig.begin(), sig.end());
+        ++have;
+    }
+    if (have < keys->required) return false;
+    result = std::move(items);
+    result.emplace_back(script.begin(), script.end());
+    return true;
+}
+
 bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreator& creator, const CScript& fromPubKey, SignatureData& sigdata)
 {
     if (sigdata.complete) return true;
@@ -802,6 +964,19 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
         result.clear();
     } else if (whichType == TxoutType::WITNESS_V1_TAPROOT && !P2SH) {
         sigdata.witness = true;
+        if (solved) {
+            sigdata.scriptWitness = CScriptWitness{result};
+        }
+        result.clear();
+    } else if (whichType == TxoutType::WITNESS_V3_PQ && !P2SH) {
+        sigdata.witness = true;
+        if (solved) {
+            sigdata.scriptWitness = CScriptWitness{result};
+        }
+        result.clear();
+    } else if (whichType == TxoutType::WITNESS_V4_PQ_SCRIPT && !P2SH) {
+        sigdata.witness = true;
+        solved = SignPQScript(provider, creator, fromPubKey, sigdata, result);
         if (solved) {
             sigdata.scriptWitness = CScriptWitness{result};
         }
@@ -940,6 +1115,8 @@ void SignatureData::MergeSignatureData(SignatureData sigdata)
         witness_script = sigdata.witness_script;
     }
     signatures.insert(std::make_move_iterator(sigdata.signatures.begin()), std::make_move_iterator(sigdata.signatures.end()));
+    pq_pubkeys.insert(sigdata.pq_pubkeys.begin(), sigdata.pq_pubkeys.end());
+    pq_sigs.insert(sigdata.pq_sigs.begin(), sigdata.pq_sigs.end());
 }
 
 namespace {
@@ -950,6 +1127,7 @@ public:
     DummySignatureChecker() = default;
     bool CheckECDSASignature(const std::vector<unsigned char>& sig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override { return sig.size() != 0; }
     bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
+    bool CheckPQSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const override { return sig.size() != 0; }
     bool CheckLockTime(const CScriptNum& nLockTime) const override { return true; }
     bool CheckSequence(const CScriptNum& nSequence) const override { return true; }
 };

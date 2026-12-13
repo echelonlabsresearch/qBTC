@@ -177,6 +177,12 @@ public:
     virtual bool GetTaprootSpendData(const XOnlyPubKey& output_key, TaprootSpendData& spenddata) const { return false; }
     virtual bool GetTaprootBuilder(const XOnlyPubKey& output_key, TaprootBuilder& builder) const { return false; }
     virtual std::vector<CPubKey> GetMuSig2ParticipantPubkeys(const CPubKey& pubkey) const { return {}; }
+    //! Whether the post-quantum key with this hash belongs to the provider. The
+    //! node keeps the post-quantum keys of all wallets in one store; a signer reads
+    //! a key from it only if the provider it was given says so.
+    virtual bool HavePQKey(const uint256& pubkey_hash) const { return false; }
+    //! Whether the provider may sign with that key.
+    virtual bool CanSignPQKey(const uint256& pubkey_hash) const { return false; }
     virtual std::map<CPubKey, std::vector<CPubKey>> GetAllMuSig2ParticipantPubkeys() const {return {}; }
     virtual void SetMuSig2SecNonce(const uint256& id, MuSig2SecNonce&& nonce) const {}
     virtual std::optional<std::reference_wrapper<MuSig2SecNonce>> GetMuSig2SecNonce(const uint256& session_id) const { return std::nullopt; }
@@ -208,6 +214,19 @@ public:
 };
 
 extern const SigningProvider& DUMMY_SIGNING_PROVIDER;
+
+/** Speaks for a set of post-quantum keys, such as those of one wallet. */
+class PQKeySigningProvider final : public SigningProvider
+{
+    const std::set<uint256> m_key_hashes;
+    const bool m_sign;
+
+public:
+    //! @param[in] sign  Whether signing is allowed, or only reading the public keys.
+    PQKeySigningProvider(std::set<uint256> key_hashes, bool sign) : m_key_hashes{std::move(key_hashes)}, m_sign{sign} {}
+    bool HavePQKey(const uint256& pubkey_hash) const override { return m_key_hashes.contains(pubkey_hash); }
+    bool CanSignPQKey(const uint256& pubkey_hash) const override { return m_sign && m_key_hashes.contains(pubkey_hash); }
+};
 
 class HidingSigningProvider : public SigningProvider
 {

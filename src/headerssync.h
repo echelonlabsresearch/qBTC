@@ -27,6 +27,10 @@ struct CompressedHeader {
     uint32_t nTime{0};
     uint32_t nBits{0};
     uint32_t nNonce{0};
+    //! Auxiliary proof of work of a merge-mined header. Unlike the fields
+    //! above it is not small, but without it the header cannot be validated
+    //! again when it is released from the redownload buffer.
+    std::shared_ptr<const CAuxPow> auxpow;
 
     CompressedHeader()
     {
@@ -38,7 +42,8 @@ struct CompressedHeader {
           hashMerkleRoot{header.hashMerkleRoot},
           nTime{header.nTime},
           nBits{header.nBits},
-          nNonce{header.nNonce}
+          nNonce{header.nNonce},
+          auxpow{header.auxpow}
     {
     }
 
@@ -51,6 +56,7 @@ struct CompressedHeader {
         ret.nTime = nTime;
         ret.nBits = nBits;
         ret.nNonce = nNonce;
+        ret.auxpow = auxpow;
         return ret;
     };
 };

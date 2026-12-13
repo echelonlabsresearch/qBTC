@@ -7,8 +7,12 @@
 
 #include <wallet/walletdb.h>
 
+#include <wallet/pq_scriptpubkeyman.h>
+
 #include <common/system.h>
 #include <key_io.h>
+#include <pqkeystore.h>
+#include <support/cleanse.h>
 #include <primitives/transaction_identifier.h>
 #include <protocol.h>
 #include <script/script.h>
@@ -63,6 +67,11 @@ const std::string WALLETDESCRIPTORCKEY{"walletdescriptorckey"};
 const std::string WALLETDESCRIPTORKEY{"walletdescriptorkey"};
 const std::string WATCHMETA{"watchmeta"};
 const std::string WATCHS{"watchs"};
+const std::string PQKEY{"pqkey"};
+const std::string PQCKEY{"pqckey"};
+const std::string PQHDMASTER{"pqhdmaster"};
+const std::string PQHDCHAIN{"pqhdchain"};
+const std::string PQHDKEY{"pqhdkey"};
 const std::unordered_set<std::string> LEGACY_TYPES{CRYPTED_KEY, CSCRIPT, DEFAULTKEY, HDCHAIN, KEYMETA, KEY, OLD_KEY, POOL, WATCHMETA, WATCHS};
 } // namespace DBKeys
 
@@ -224,6 +233,38 @@ bool WalletBatch::EraseActiveScriptPubKeyMan(uint8_t type, bool internal)
 {
     const std::string key{internal ? DBKeys::ACTIVEINTERNALSPK : DBKeys::ACTIVEEXTERNALSPK};
     return EraseIC(make_pair(key, type));
+}
+
+bool WalletBatch::WriteCryptedPQKey(const uint256& pubkey_hash, const std::vector<unsigned char>& pubkey, const std::vector<unsigned char>& crypted_seckey)
+{
+    if (!WriteIC(std::make_pair(DBKeys::PQCKEY, pubkey_hash), std::make_pair(pubkey, crypted_seckey), true)) return false;
+    EraseIC(std::make_pair(DBKeys::PQKEY, pubkey_hash));
+    return true;
+}
+
+bool WalletBatch::WritePQKey(const uint256& pubkey_hash, const std::vector<unsigned char>& pubkey, const std::vector<unsigned char>& seckey)
+{
+    return WriteIC(std::make_pair(DBKeys::PQKEY, pubkey_hash), std::make_pair(pubkey, seckey), false);
+}
+
+bool WalletBatch::WritePQHDMaster(const CKeyID& master_id)
+{
+    return WriteIC(DBKeys::PQHDMASTER, master_id);
+}
+
+bool WalletBatch::WritePQHDChain(const std::pair<uint16_t, uint8_t>& chain, const PQHDChainState& state)
+{
+    return WriteIC(std::make_pair(DBKeys::PQHDCHAIN, chain), state);
+}
+
+bool WalletBatch::WritePQHDKey(const std::pair<uint16_t, uint8_t>& chain, uint32_t index, const uint256& pubkey_hash)
+{
+    return WriteIC(std::make_pair(DBKeys::PQHDKEY, std::make_pair(chain, index)), pubkey_hash);
+}
+
+bool WalletBatch::ErasePQKey(const uint256& pubkey_hash)
+{
+    return EraseIC(std::make_pair(DBKeys::PQKEY, pubkey_hash));
 }
 
 bool WalletBatch::WriteDescriptorKey(const uint256& desc_id, const CPubKey& pubkey, const CPrivKey& privkey)
@@ -1192,6 +1233,79 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
         // may reference the unknown descriptor's ID which can result in a misleading corruption error
         // when in reality the wallet is simply too new.
         if (result == DBErrors::UNKNOWN_DESCRIPTOR) return result;
+
+        // The post-quantum key manager must exist before transactions are
+        // loaded, or outputs paying its post-quantum keys are not recognized as the
+        // wallet's own and drop out of its balance.
+        pwallet->EnsurePQScriptPubKeyMan();
+        for (const std::string& record_type : {DBKeys::PQKEY, DBKeys::PQCKEY}) {
+            DataStream prefix_stream;
+            prefix_stream << record_type;
+            auto prefix = std::as_bytes(std::span{prefix_stream.data(), prefix_stream.size()});
+            std::unique_ptr<DatabaseCursor> cursor = m_batch->GetNewPrefixCursor(prefix);
+            if (!cursor) continue;
+            while (true) {
+                DataStream key, value;
+                DatabaseCursor::Status status = cursor->Next(key, value);
+                if (status == DatabaseCursor::Status::DONE) break;
+                if (status == DatabaseCursor::Status::FAIL) {
+                    result = std::max(result, DBErrors::NONCRITICAL_ERROR);
+                    break;
+                }
+                std::string type;
+                uint256 pubkey_hash;
+                std::vector<unsigned char> pubkey, seckey;
+                key >> type >> pubkey_hash;
+                value >> pubkey >> seckey;
+                bool loaded;
+                if (record_type == DBKeys::PQCKEY) {
+                    loaded = pwallet->GetPQScriptPubKeyMan()->LoadCryptedKey(pubkey_hash, std::move(pubkey), std::move(seckey));
+                } else {
+                    PQKeyStore::SecureBytes seckey_secure(seckey.begin(), seckey.end());
+                    memory_cleanse(seckey.data(), seckey.size());
+                    loaded = pwallet->GetPQScriptPubKeyMan()->LoadKey(pubkey_hash, std::move(pubkey), std::move(seckey_secure));
+                }
+                if (!loaded) {
+                    pwallet->WalletLogPrintf("Error: invalid post-quantum key record %s", pubkey_hash.GetHex());
+                    result = DBErrors::CORRUPT;
+                }
+            }
+        }
+        // How the keys are derived.
+        if (CKeyID master_id; m_batch->Read(DBKeys::PQHDMASTER, master_id)) {
+            pwallet->GetPQScriptPubKeyMan()->LoadHDMaster(master_id);
+        }
+        for (const std::string& record_type : {DBKeys::PQHDCHAIN, DBKeys::PQHDKEY}) {
+            DataStream prefix_stream;
+            prefix_stream << record_type;
+            auto prefix = std::as_bytes(std::span{prefix_stream.data(), prefix_stream.size()});
+            std::unique_ptr<DatabaseCursor> cursor = m_batch->GetNewPrefixCursor(prefix);
+            if (!cursor) continue;
+            while (true) {
+                DataStream key, value;
+                DatabaseCursor::Status status = cursor->Next(key, value);
+                if (status == DatabaseCursor::Status::DONE) break;
+                if (status == DatabaseCursor::Status::FAIL) {
+                    result = std::max(result, DBErrors::NONCRITICAL_ERROR);
+                    break;
+                }
+                std::string type;
+                PQHDChainId chain;
+                key >> type >> chain;
+                if (record_type == DBKeys::PQHDCHAIN) {
+                    PQHDChainState state;
+                    value >> state;
+                    pwallet->GetPQScriptPubKeyMan()->LoadHDChain(chain, state);
+                } else {
+                    uint32_t index;
+                    uint256 pubkey_hash;
+                    key >> index;
+                    value >> pubkey_hash;
+                    pwallet->GetPQScriptPubKeyMan()->LoadHDKey(chain, index, pubkey_hash);
+                }
+            }
+        }
+
 
         // Load address book
         result = std::max(LoadAddressBookRecords(pwallet, *m_batch), result);

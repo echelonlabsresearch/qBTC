@@ -136,6 +136,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].threshold = 1815; // 90%
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].period = 2016;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].bit = 4;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].min_activation_height = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].threshold = 1815; // 90%
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].period = 2016;
+
         ApplyDeploymentOptions(opts.dep_opts);
 
         consensus.nMinimumChainWork = uint256{"000000000000000000000000000000000000000145ec036acc5ba740052af1a0"};
@@ -267,6 +274,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].threshold = 1512; // 75%
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].period = 2016;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].bit = 4;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].min_activation_height = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].threshold = 1512; // 75%
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].period = 2016;
+
         ApplyDeploymentOptions(opts.dep_opts);
 
         consensus.nMinimumChainWork = uint256{"0000000000000000000000000000000000000000000017f49f702147f10c0eb6"};
@@ -374,6 +388,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].min_activation_height = 0; // No activation delay
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].threshold = 1512; // 75%
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].period = 2016;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].bit = 4;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].min_activation_height = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].threshold = 1512; // 75%
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].period = 2016;
 
         ApplyDeploymentOptions(opts.dep_opts);
 
@@ -527,6 +548,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].threshold = 1815; // 90%
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].period = 2016;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].bit = 4;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].min_activation_height = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].threshold = 1815; // 90%
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].period = 2016;
+
         ApplyDeploymentOptions(options.dep_opts);
 
         pchMessageStart = kernel::GetSignetMessageStart(consensus.signet_challenge);
@@ -614,6 +642,13 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].threshold = 108; // 75%
         consensus.vDeployments[Consensus::DEPLOYMENT_TESTDUMMY].period = 144; // Faster than normal for regtest (144 instead of 2016)
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].bit = 4;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].min_activation_height = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].threshold = 108; // 75%
+        consensus.vDeployments[Consensus::DEPLOYMENT_WITNESS_V3].period = 144;
+
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
@@ -627,6 +662,38 @@ public:
         m_assumed_chain_state_size = 0;
 
         ApplyDeploymentOptions(opts.dep_opts);
+
+        for (const auto& [name, value] : opts.pq_params) {
+            if (name == "forkid") {
+                consensus.sighash_fork_id = static_cast<uint32_t>(value);
+            } else if (name == "phasea") {
+                consensus.PQPhaseAHeight = static_cast<int>(value);
+            } else if (name == "phaseb") {
+                consensus.PQPhaseBHeight = static_cast<int>(value);
+            } else if (name == "witnessdiscount") {
+                consensus.pq_witness_discount = static_cast<int>(value);
+            } else if (name == "rescuedelay") {
+                consensus.PQRescueDelay = static_cast<int>(value);
+            } else if (name == "auxpow") {
+                consensus.AuxpowStartHeight = static_cast<int>(value);
+            } else if (name == "auxpowchainid") {
+                consensus.nAuxpowChainId = static_cast<int32_t>(value);
+            } else if (name == "asert") {
+                consensus.AsertAnchorHeight = static_cast<int>(value);
+                consensus.fPowNoRetargeting = false;
+            } else if (name == "aserthalflife") {
+                consensus.nAsertHalfLife = value;
+            } else if (name == "heightoffset") {
+                consensus.nHeightOffset = static_cast<int>(value);
+            } else {
+                throw std::runtime_error("Unknown -pqparam name: " + name);
+            }
+        }
+        consensus.genesis_snapshot = opts.genesis_snapshot;
+        if (consensus.genesis_snapshot) {
+            // A regtest snapshot comes from another regtest node.
+            consensus.genesis_snapshot->source_magic = {0xfa, 0xbf, 0xb5, 0xda};
+        }
 
         genesis = CreateGenesisBlock(1296688602, 2, 0x207fffff, 1, 50 * COIN);
         consensus.hashGenesisBlock = genesis.GetHash();

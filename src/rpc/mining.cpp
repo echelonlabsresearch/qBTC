@@ -17,6 +17,7 @@
 #include <consensus/merkle.h>
 #include <consensus/params.h>
 #include <consensus/validation.h>
+#include <consensus/pqchain.h>
 #include <core_io.h>
 #include <crypto/hex_base.h>
 #include <interfaces/types.h>
@@ -960,7 +961,14 @@ static RPCMethod getblocktemplate()
             nTxSigOps /= WITNESS_SCALE_FACTOR;
         }
         entry.pushKV("sigops", nTxSigOps);
-        entry.pushKV("weight", GetTransactionWeight(tx));
+        // Where post-quantum witness data is discounted, report the weight that
+        // counts toward the limit; the mempool knows it.
+        int64_t tx_weight{GetTransactionWeight(tx)};
+        if (GetPQWitnessDiscount() > 1) {
+            LOCK(mempool.cs);
+            if (const CTxMemPoolEntry* mempool_entry{mempool.GetEntry(tx.GetHash())}) tx_weight = mempool_entry->GetTxWeight();
+        }
+        entry.pushKV("weight", tx_weight);
 
         transactions.push_back(std::move(entry));
     }
@@ -1035,7 +1043,7 @@ static RPCMethod getblocktemplate()
     result.pushKV("mutable", std::move(aMutable));
     result.pushKV("noncerange", "00000000ffffffff");
     int64_t nSigOpLimit = MAX_BLOCK_SIGOPS_COST;
-    int64_t nSizeLimit = MAX_BLOCK_SERIALIZED_SIZE;
+    int64_t nSizeLimit = MaxBlockSerializedSize();
     if (fPreSegWit) {
         CHECK_NONFATAL(nSigOpLimit % WITNESS_SCALE_FACTOR == 0);
         nSigOpLimit /= WITNESS_SCALE_FACTOR;
@@ -1158,10 +1166,183 @@ static RPCMethod submitheader()
     };
 }
 
+namespace {
+/** Blocks handed out by createauxblock that wait for their auxiliary proof of work. */
+struct AuxBlockCache {
+    Mutex mutex;
+    //! Candidate blocks by hash. All of them build on `tip`.
+    std::map<uint256, std::shared_ptr<CBlock>> blocks GUARDED_BY(mutex);
+    uint256 tip GUARDED_BY(mutex);
+    //! The most recent candidate, reused for a short while so that repeated
+    //! polling does not make miners restart their work.
+    std::shared_ptr<CBlock> current GUARDED_BY(mutex);
+    CScript current_script GUARDED_BY(mutex);
+    unsigned int current_mempool_updates GUARDED_BY(mutex){0};
+    NodeClock::time_point current_time GUARDED_BY(mutex){};
+};
+AuxBlockCache g_aux_block_cache;
+
+/** How long createauxblock keeps returning the same candidate while the mempool changes. */
+constexpr auto AUX_BLOCK_REFRESH_INTERVAL{30s};
+} // namespace
+
+static RPCMethod createauxblock()
+{
+    return RPCMethod{
+        "createauxblock",
+        "Create a block to be merge-mined and return what a miner of the parent chain needs to commit to it.\n"
+        "The block pays its reward to the given address. Once a parent-chain block that commits to the\n"
+        "returned hash meets the target, hand its proof to submitauxblock.\n",
+        {
+            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "The address the block reward is paid to"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::STR_HEX, "hash", "Hash of the block to commit to"},
+                {RPCResult::Type::NUM, "chainid", "This chain's id, which fixes its slot in the merged-mining tree"},
+                {RPCResult::Type::STR_HEX, "previousblockhash", "Hash of the block it builds on"},
+                {RPCResult::Type::NUM, "coinbasevalue", "Value of the block's coinbase output in satoshis"},
+                {RPCResult::Type::STR_HEX, "bits", "Compact target the parent block's hash must meet"},
+                {RPCResult::Type::NUM, "height", "Height of the block"},
+                {RPCResult::Type::STR_HEX, "_target", "The target as 32 bytes, least significant byte first"},
+            },
+        },
+        RPCExamples{
+            HelpExampleCli("createauxblock", "\"address\"")
+            + HelpExampleRpc("createauxblock", "\"address\"")
+        },
+        [&](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+{
+    const CTxDestination destination{DecodeDestination(request.params[0].get_str())};
+    if (!IsValidDestination(destination)) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address");
+    }
+    const CScript coinbase_output_script{GetScriptForDestination(destination)};
+
+    NodeContext& node = EnsureAnyNodeContext(request.context);
+    node::BlockTemplateManager& block_template_manager = EnsureBlockTemplateManager(node);
+    ChainstateManager& chainman = EnsureChainman(node);
+    const CTxMemPool& mempool = EnsureMemPool(node);
+    const Consensus::Params& consensus{chainman.GetConsensus()};
+
+    const auto [tip_hash, tip_height]{WITH_LOCK(::cs_main, return std::make_pair(chainman.ActiveChain().Tip()->GetBlockHash(), chainman.ActiveChain().Height()))};
+    if (tip_height + 1 < consensus.AuxpowStartHeight) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Merged mining is not active for the next block");
+    }
+
+    LOCK(g_aux_block_cache.mutex);
+    AuxBlockCache& cache{g_aux_block_cache};
+    if (cache.tip != tip_hash) {
+        // Candidates for an old tip can no longer become blocks.
+        cache.blocks.clear();
+        cache.current.reset();
+        cache.tip = tip_hash;
+    }
+    const auto now{NodeClock::now()};
+    const bool stale{!cache.current || cache.current_script != coinbase_output_script ||
+                     (mempool.GetTransactionsUpdated() != cache.current_mempool_updates && now - cache.current_time >= AUX_BLOCK_REFRESH_INTERVAL)};
+    if (stale) {
+        const unsigned int mempool_updates{mempool.GetTransactionsUpdated()};
+        auto block_template{block_template_manager.CreateNewTemplate({.coinbase_output_script = coinbase_output_script})};
+        auto block{std::make_shared<CBlock>(block_template->block)};
+        if (block->hashPrevBlock != tip_hash) {
+            throw JSONRPCError(RPC_MISC_ERROR, "The chain tip changed, try again");
+        }
+        block->nVersion |= VERSION_AUXPOW;
+        block->hashMerkleRoot = BlockMerkleRoot(*block);
+        cache.blocks[block->GetHash()] = block;
+        cache.current = block;
+        cache.current_script = coinbase_output_script;
+        cache.current_mempool_updates = mempool_updates;
+        cache.current_time = now;
+    }
+    const CBlock& block{*cache.current};
+
+    arith_uint256 target;
+    target.SetCompact(block.nBits);
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("hash", block.GetHash().GetHex());
+    result.pushKV("chainid", block.GetChainId());
+    result.pushKV("previousblockhash", block.hashPrevBlock.GetHex());
+    result.pushKV("coinbasevalue", block.vtx[0]->GetValueOut());
+    result.pushKV("bits", strprintf("%08x", block.nBits));
+    result.pushKV("height", tip_height + 1);
+    result.pushKV("_target", HexStr(ArithToUint256(target)));
+    return result;
+},
+    };
+}
+
+static RPCMethod submitauxblock()
+{
+    return RPCMethod{
+        "submitauxblock",
+        "Submit the auxiliary proof of work for a block created by createauxblock.\n",
+        {
+            {"hash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "Hash of the block, as returned by createauxblock"},
+            {"auxpow", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The serialized auxiliary proof of work: parent coinbase transaction, its merkle branch, the merged-mining branch and index, and the parent block header"},
+        },
+        RPCResult{RPCResult::Type::BOOL, "", "Whether the block was accepted"},
+        RPCExamples{
+            HelpExampleCli("submitauxblock", "\"hash\" \"auxpow\"")
+            + HelpExampleRpc("submitauxblock", "\"hash\", \"auxpow\"")
+        },
+        [&](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+{
+    const uint256 hash{ParseHashV(request.params[0], "hash")};
+    const std::vector<unsigned char> auxpow_data{ParseHexV(request.params[1], "auxpow")};
+
+    auto auxpow{std::make_shared<CAuxPow>()};
+    try {
+        SpanReader reader{auxpow_data};
+        reader >> *auxpow;
+        if (!reader.empty()) throw std::ios_base::failure("extra data");
+    } catch (const std::exception&) {
+        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Auxiliary proof of work decode failed");
+    }
+
+    std::shared_ptr<CBlock> block;
+    {
+        LOCK(g_aux_block_cache.mutex);
+        const auto it{g_aux_block_cache.blocks.find(hash)};
+        if (it == g_aux_block_cache.blocks.end()) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Block hash unknown; it was not created by createauxblock or the chain has moved on");
+        }
+        // Work on a copy, so that a bad proof does not spoil the candidate.
+        block = std::make_shared<CBlock>(*it->second);
+    }
+    block->auxpow = std::move(auxpow);
+
+    ChainstateManager& chainman = EnsureAnyChainman(request.context);
+    std::string reason;
+    if (!block->auxpow->Check(block->GetHash(), chainman.GetConsensus().nAuxpowChainId, reason)) {
+        throw JSONRPCError(RPC_VERIFY_ERROR, reason);
+    }
+    if (!CheckHeaderProofOfWork(*block, chainman.GetConsensus())) {
+        throw JSONRPCError(RPC_VERIFY_ERROR, "high-hash");
+    }
+
+    bool new_block{false};
+    auto sc = std::make_shared<node::BlockValidationStateCatcher>(block->GetHash());
+    CHECK_NONFATAL(chainman.m_options.signals)->RegisterSharedValidationInterface(sc);
+    const bool accepted{chainman.ProcessNewBlock(block, /*force_processing=*/true, /*min_pow_checked=*/true, /*new_block=*/&new_block)};
+    CHECK_NONFATAL(chainman.m_options.signals)->UnregisterSharedValidationInterface(sc);
+    if (accepted && sc->m_state && !sc->m_state->IsValid()) {
+        throw JSONRPCError(RPC_VERIFY_ERROR, sc->m_state->ToString());
+    }
+    return accepted;
+},
+    };
+}
+
 void RegisterMiningRPCCommands(CRPCTable& t)
 {
     static const CRPCCommand commands[]{
         {"mining", &getnetworkhashps},
+        {"mining", &createauxblock},
+        {"mining", &submitauxblock},
         {"mining", &getmininginfo},
         {"mining", &prioritisetransaction},
         {"mining", &getprioritisedtransactions},

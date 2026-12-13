@@ -29,8 +29,29 @@ std::optional<arith_uint256> DeriveTarget(unsigned int nBits, uint256 pow_limit)
 unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params&);
 unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nFirstBlockTime, const Consensus::Params&);
 
+/**
+ * ASERT difficulty adjustment (the "aserti3-2d" algorithm): the target is the
+ * anchor block's target, scaled by two to the power of how far the chain is
+ * behind (or ahead of) its schedule, measured in half-lives.
+ *
+ * @param[in] ref_target   Target of the anchor block.
+ * @param[in] spacing      Intended seconds between blocks.
+ * @param[in] time_diff    Seconds from the anchor block's parent to the latest block.
+ * @param[in] height_diff  Blocks from the anchor block to the latest block.
+ * @param[in] pow_limit    Easiest target allowed.
+ * @param[in] half_life    Seconds of schedule drift that double or halve the target.
+ */
+arith_uint256 CalculateASERT(const arith_uint256& ref_target, int64_t spacing, int64_t time_diff, int64_t height_diff, const arith_uint256& pow_limit, int64_t half_life);
+
 /** Check whether a block hash satisfies the proof-of-work requirement specified by nBits */
 bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params&);
+
+/**
+ * Check the proof of work of a header: its own hash, or on a merge-mined
+ * chain the hash of the parent block in its auxiliary proof of work, which
+ * must also commit to this header.
+ */
+bool CheckHeaderProofOfWork(const CBlockHeader& header, const Consensus::Params&);
 bool CheckProofOfWorkImpl(uint256 hash, unsigned int nBits, const Consensus::Params&);
 
 /**

@@ -93,6 +93,8 @@ public:
             break;
         case SigVersion::TAPROOT:
         case SigVersion::TAPSCRIPT:
+        case SigVersion::WITNESS_V3:
+        case SigVersion::PQ_SCRIPT:
             AssertUnreachable();
         }
     }

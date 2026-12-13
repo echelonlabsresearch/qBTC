@@ -107,6 +107,7 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
   common/args.cpp
   common/bloom.cpp
   common/bip352.cpp
+  consensus/pqchain.cpp
   common/config.cpp
   common/init.cpp
   common/interfaces.cpp
@@ -137,6 +138,7 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
   outputtype.cpp
   policy/feerate.cpp
   policy/policy.cpp
+  pqkeystore.cpp
   pow.cpp
   protocol.cpp
   psbt.cpp
@@ -276,6 +278,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   rpc/server.cpp
   rpc/server_util.cpp
   rpc/signmessage.cpp
+  rpc/pq.cpp
   rpc/txoutproof.cpp
   script/sigcache.cpp
   signet.cpp

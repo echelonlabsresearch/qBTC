@@ -5,6 +5,7 @@
 #ifndef BITCOIN_NODE_CHAINSTATE_H
 #define BITCOIN_NODE_CHAINSTATE_H
 
+#include <util/fs.h>
 #include <util/translation.h>
 #include <validation.h>
 
@@ -26,6 +27,9 @@ struct ChainstateLoadOptions {
     // Whether to wipe the chainstate database when loading it. If set, this
     // will cause the chainstate database to be rebuilt starting from genesis.
     bool wipe_chainstate_db{false};
+    //! UTXO snapshot file with the chain's starting balances. Needed whenever
+    //! the chainstate database is built from scratch on a chain that has them.
+    fs::path genesis_snapshot_file{};
     bool prune{false};
     //! Setting require_full_verification to true will require all checks at
     //! check_level (below) to succeed for loading to succeed. Setting it to

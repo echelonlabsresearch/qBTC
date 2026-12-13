@@ -31,6 +31,8 @@ enum class TxoutType {
     WITNESS_V0_SCRIPTHASH,
     WITNESS_V0_KEYHASH,
     WITNESS_V1_TAPROOT,
+    WITNESS_V3_PQ,
+    WITNESS_V4_PQ_SCRIPT, //!< Pay to post-quantum script hash
     WITNESS_UNKNOWN, //!< Only for Witness versions not already defined above
 };
 

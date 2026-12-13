@@ -119,6 +119,18 @@ std::string ScriptErrorString(const ScriptError serror)
             return "Signature is found in scriptCode";
         case SCRIPT_ERR_SCRIPTNUM:
             return "Script number overflowed or is non-minimally encoded";
+        case SCRIPT_ERR_PQ_PUBKEY_SIZE:
+            return "Invalid post-quantum public key size";
+        case SCRIPT_ERR_PQ_PUBKEY_MISMATCH:
+            return "Post-quantum public key does not match witness program";
+        case SCRIPT_ERR_PQ_SIG_SIZE:
+            return "Invalid post-quantum signature size";
+        case SCRIPT_ERR_PQ_SIG_HASHTYPE:
+            return "Invalid post-quantum signature hash type";
+        case SCRIPT_ERR_PQ_SIG:
+            return "Invalid post-quantum signature";
+        case SCRIPT_ERR_LEGACY_SIG_SUNSET:
+            return "ECDSA and Schnorr signatures are no longer accepted";
         case SCRIPT_ERR_UNKNOWN_ERROR:
         case SCRIPT_ERR_ERROR_COUNT:
             break;

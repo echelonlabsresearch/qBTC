@@ -14,6 +14,7 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
+#include <consensus/pqchain.h>
 #include <consensus/tx_check.h>
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
@@ -146,7 +147,7 @@ const CBlockIndex* Chainstate::FindForkInGlobalIndex(const CBlockLocator& locato
     return m_chain.Genesis();
 }
 
-bool CheckFinalTxAtTip(const CBlockIndex& active_chain_tip, const CTransaction& tx)
+bool CheckFinalTxAtTip(const CBlockIndex& active_chain_tip, const CTransaction& tx, int height_offset)
 {
     AssertLockHeld(cs_main);
 
@@ -156,7 +157,7 @@ bool CheckFinalTxAtTip(const CBlockIndex& active_chain_tip, const CTransaction& 
     // evaluated is what is used. Thus if we want to know if a
     // transaction can be part of the *next* block, we need to call
     // IsFinalTx() with one more than active_chain_tip.Height().
-    const int nBlockHeight = active_chain_tip.nHeight + 1;
+    const int nBlockHeight = active_chain_tip.nHeight + 1 + height_offset;
 
     // BIP113 requires that time-locked transactions have nLockTime set to
     // less than the median time of the previous block they're contained in.
@@ -347,7 +348,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
         const CTransaction& tx = it->GetTx();
 
         // The transaction must be final.
-        if (!CheckFinalTxAtTip(*Assert(m_chain.Tip()), tx)) return true;
+        if (!CheckFinalTxAtTip(*Assert(m_chain.Tip()), tx, m_chainman.GetConsensus().nHeightOffset)) return true;
 
         const LockPoints& lp = it->GetLockPoints();
         // CheckSequenceLocksAtTip checks if the transaction will be final in the next block to be
@@ -377,6 +378,20 @@ void Chainstate::MaybeUpdateMempoolForReorg(
                 if (coin.IsCoinBase() && mempool_spend_height - coin.nHeight < COINBASE_MATURITY) {
                     return true;
                 }
+            }
+        }
+        // A rescue commitment must still be buried deep enough.
+        for (const CTxIn& txin : tx.vin) {
+            const Coin& coin{CoinsTip().AccessCoin(txin.prevout)};
+            if (coin.IsSpent()) {
+                // The parent is unconfirmed (again). A commitment is never spendable from the mempool.
+                const CTransactionRef parent{m_mempool->get(txin.prevout.hash)};
+                if (parent && txin.prevout.n < parent->vout.size() && GetRescueCommitment(txin, parent->vout[txin.prevout.n])) return true;
+                continue;
+            }
+            if (GetRescueCommitment(txin, coin.out) &&
+                int64_t{coin.nHeight} + m_chainman.GetConsensus().PQRescueDelay > m_chain.Tip()->nHeight + 1) {
+                return true;
             }
         }
         // Transaction is still valid and cached LockPoints are updated.
@@ -805,7 +820,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // Only accept nLockTime-using transactions that can be mined in the next
     // block; we don't want our mempool filled up with transactions that can't
     // be mined yet.
-    if (!CheckFinalTxAtTip(*Assert(m_active_chainstate.m_chain.Tip()), tx)) {
+    if (!CheckFinalTxAtTip(*Assert(m_active_chainstate.m_chain.Tip()), tx, m_active_chainstate.m_chainman.GetConsensus().nHeightOffset)) {
         return state.Invalid(TxValidationResult::TX_PREMATURE_SPEND, "non-final");
     }
 
@@ -882,6 +897,18 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return false; // state filled in by CheckTxInputs
     }
 
+    // Rules of the post-quantum migration, as they will apply to the next block.
+    {
+        const Consensus::Params& consensus{m_active_chainstate.m_chainman.GetConsensus()};
+        const int next_height{m_active_chainstate.m_chain.Height() + 1};
+        if (next_height >= consensus.PQPhaseAHeight && !CheckPQPhaseAOutputs(tx, state)) {
+            return false; // state filled in by CheckPQPhaseAOutputs
+        }
+        if (!CheckRescueCommitmentMaturity(tx, state, m_view, next_height, consensus.PQRescueDelay)) {
+            return false; // state filled in by CheckRescueCommitmentMaturity
+        }
+    }
+
     if (m_pool.m_opts.require_standard) {
         state = ValidateInputsStandardness(tx, m_view);
         if (state.IsInvalid()) {
@@ -913,7 +940,12 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     if (!m_subpackage.m_changeset) {
         m_subpackage.m_changeset = m_pool.GetChangeSet();
     }
-    ws.m_tx_handle = m_subpackage.m_changeset->StageAddition(ptx, ws.m_base_fees, nAcceptTime, m_active_chainstate.m_chain.Height(), entry_sequence, fSpendsCoinbase, nSigOpsCost, lock_points.value());
+    // Fees, limits and block space are all accounted in discounted weight.
+    const int32_t weight_reduction{static_cast<int32_t>(GetPQWitnessWeightReduction(tx, m_view, m_active_chainstate.m_chainman.GetConsensus().pq_witness_discount))};
+    if (m_pool.m_opts.require_standard && GetTransactionWeight(tx) - weight_reduction > MAX_STANDARD_TX_WEIGHT) {
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, "tx-size");
+    }
+    ws.m_tx_handle = m_subpackage.m_changeset->StageAddition(ptx, ws.m_base_fees, nAcceptTime, m_active_chainstate.m_chain.Height(), entry_sequence, fSpendsCoinbase, nSigOpsCost, lock_points.value(), weight_reduction);
 
     // ws.m_modified_fees includes any fee deltas from PrioritiseTransaction
     ws.m_modified_fees = ws.m_tx_handle->GetModifiedFee();
@@ -1125,7 +1157,11 @@ bool MemPoolAccept::PolicyScriptChecks(Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    const script_verify_flags scriptVerifyFlags = (m_pool.m_opts.require_standard ? STANDARD_SCRIPT_VERIFY_FLAGS : m_active_chainstate.m_chainman.m_all_consensus_script_flags);
+    script_verify_flags scriptVerifyFlags = (m_pool.m_opts.require_standard ? STANDARD_SCRIPT_VERIFY_FLAGS : m_active_chainstate.m_chainman.m_all_consensus_script_flags);
+    // The legacy signature sunset is a consensus rule of the next block.
+    if (m_active_chainstate.m_chain.Height() + 1 >= m_active_chainstate.m_chainman.GetConsensus().PQPhaseBHeight) {
+        scriptVerifyFlags |= SCRIPT_VERIFY_LEGACY_SIG_SUNSET;
+    }
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
@@ -2088,7 +2124,17 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
     }
     assert(txdata.m_spent_outputs.size() == tx.vin.size());
 
+    // After the legacy signature sunset, an input may still be authorized by
+    // ECDSA if the transaction also spends a rescue commitment made for it.
+    // Which inputs those are follows from the transaction and the outputs it
+    // spends alone, so it is safe to cache the result under the wtxid.
+    std::vector<bool> rescued_inputs;
+    if (flags & SCRIPT_VERIFY_LEGACY_SIG_SUNSET) {
+        rescued_inputs = GetRescuedInputs(tx, txdata.m_spent_outputs);
+    }
+
     for (unsigned int i = 0; i < tx.vin.size(); i++) {
+        const script_verify_flags input_flags{!rescued_inputs.empty() && rescued_inputs[i] ? flags & ~SCRIPT_VERIFY_LEGACY_SIG_SUNSET : flags};
 
         // We very carefully only pass in things to CScriptCheck which
         // are clearly committed to by tx' witness hash. This provides
@@ -2097,7 +2143,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
         // spent being checked as a part of CScriptCheck.
 
         // Verify signature
-        CScriptCheck check(txdata.m_spent_outputs[i], tx, validation_cache.m_signature_cache, i, flags, cacheSigStore, &txdata);
+        CScriptCheck check(txdata.m_spent_outputs[i], tx, validation_cache.m_signature_cache, i, input_flags, cacheSigStore, &txdata);
         if (pvChecks) {
             pvChecks->emplace_back(std::move(check));
         } else if (auto result = check(); result.has_value()) {
@@ -2312,6 +2358,7 @@ script_verify_flags ChainstateManager::GetAllConsensusScriptFlags(const Consensu
     flags |= add_pending_flag<SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY>(params, Consensus::DEPLOYMENT_CLTV);
     flags |= add_pending_flag<SCRIPT_VERIFY_CHECKSEQUENCEVERIFY>(params, Consensus::DEPLOYMENT_CSV);
     flags |= add_pending_flag<SCRIPT_VERIFY_NULLDUMMY>(params, Consensus::DEPLOYMENT_SEGWIT);
+    flags |= add_pending_flag<SCRIPT_VERIFY_WITNESS_V3>(params, Consensus::DEPLOYMENT_WITNESS_V3);
 
     return flags;
 }
@@ -2356,11 +2403,23 @@ script_verify_flags GetBlockScriptFlags(const CBlockIndex& block_index, const Ch
         flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
+    if (DeploymentActiveAt(block_index, chainman, Consensus::DEPLOYMENT_WITNESS_V3)) {
+        flags |= SCRIPT_VERIFY_WITNESS_V3;
+    }
+
+
     // Note: flags returned from this function must also be included in
     // GetAllConsensusScriptFlags() above.
     Assume((chainman.m_all_consensus_script_flags & flags) == flags);
 
-    return flags;
+    // BIP 361 phase B: ECDSA and Schnorr signatures stop being accepted. This
+    // flag is kept out of the set above on purpose: it is not a rule that
+    // transactions can be checked against ahead of its activation height.
+    script_verify_flags block_flags{flags};
+    if (block_index.nHeight >= consensusparams.PQPhaseBHeight) {
+        block_flags |= SCRIPT_VERIFY_LEGACY_SIG_SUNSET;
+    }
+    return block_flags;
 }
 
 
@@ -2595,6 +2654,8 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     int nInputs = 0;
     int64_t nSigOpsCost = 0;
     blockundo.vtxundo.reserve(block.vtx.size() - 1);
+    // Weight the block is spared by the discount for post-quantum witness data.
+    int64_t pq_weight_reduction{0};
     for (unsigned int i = 0; i < block.vtx.size(); i++)
     {
         if (!state.IsValid()) break;
@@ -2617,6 +2678,16 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             if (!MoneyRange(nFees)) {
                 state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-accumulated-fee-outofrange",
                               "accumulated fee in the block out of range");
+                break;
+            }
+
+            pq_weight_reduction += GetPQWitnessWeightReduction(tx, view, params.GetConsensus().pq_witness_discount);
+
+            // A rescue commitment must be buried before it can be spent.
+            if (!CheckRescueCommitmentMaturity(tx, tx_state, view, pindex->nHeight, params.GetConsensus().PQRescueDelay)) {
+                state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
+                              tx_state.GetRejectReason(),
+                              tx_state.GetDebugMessage() + " in transaction " + tx.GetHash().ToString());
                 break;
             }
 
@@ -2673,6 +2744,11 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         }
         UpdateCoins(tx, view, i == 0 ? undoDummy : blockundo.vtxundo.back(), pindex->nHeight);
     }
+    if (state.IsValid() && params.GetConsensus().pq_witness_discount > 1 &&
+        GetBlockWeight(block) - pq_weight_reduction > MAX_BLOCK_WEIGHT) {
+        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-weight", "weight limit failed");
+    }
+
     const auto time_3{SteadyClock::now()};
     m_chainman.time_connect += time_3 - time_2;
     LogDebug(BCLog::BENCH, "      - Connect %u transactions: %.2fms (%.3fms/tx, %.3fms/txin) [%.2fs (%.2fms/blk)]\n", (unsigned)block.vtx.size(),
@@ -2681,7 +2757,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
              Ticks<SecondsDouble>(m_chainman.time_connect),
              Ticks<MillisecondsDouble>(m_chainman.time_connect) / m_chainman.num_blocks_total);
 
-    CAmount blockReward = nFees + GetBlockSubsidy(pindex->nHeight, params.GetConsensus());
+    CAmount blockReward = nFees + GetBlockSubsidy(pindex->nHeight + params.GetConsensus().nHeightOffset, params.GetConsensus());
     if (block.vtx[0]->GetValueOut() > blockReward && state.IsValid()) {
         state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cb-amount",
                       strprintf("coinbase pays too much (actual=%d vs limit=%d)", block.vtx[0]->GetValueOut(), blockReward));
@@ -3197,7 +3273,7 @@ bool Chainstate::ConnectTip(
     Chainstate& current_cs{m_chainman.CurrentChainstate()};
     m_chainman.MaybeValidateSnapshot(*this, current_cs);
 
-    connected_blocks.emplace_back(pindexNew, std::move(block_to_connect));
+    connected_blocks.push_back(ConnectedBlock{pindexNew, std::move(block_to_connect)});
     return true;
 }
 
@@ -3920,7 +3996,7 @@ void ChainstateManager::ReceivedBlockTransactions(const CBlock& block, CBlockInd
 static bool CheckBlockHeader(const CBlockHeader& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true)
 {
     // Check proof of work matches claimed amount
-    if (fCheckPOW && !CheckProofOfWork(block.GetHash(), block.nBits, consensusParams))
+    if (fCheckPOW && !CheckHeaderProofOfWork(block, consensusParams))
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "high-hash", "proof of work failed");
 
     return true;
@@ -4113,7 +4189,7 @@ void ChainstateManager::GenerateCoinbaseCommitment(CBlock& block, const CBlockIn
 bool HasValidProofOfWork(std::span<const CBlockHeader> headers, const Consensus::Params& consensusParams)
 {
     return std::ranges::all_of(headers,
-                               [&](const auto& header) { return CheckProofOfWork(header.GetHash(), header.nBits, consensusParams); });
+                               [&](const auto& header) { return CheckHeaderProofOfWork(header, consensusParams); });
 }
 
 bool IsBlockMutated(const CBlock& block, bool check_witness_root)
@@ -4180,6 +4256,18 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
     if (block.nBits != GetNextWorkRequired(pindexPrev, &block, consensusParams))
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-diffbits", "incorrect proof of work");
 
+    // Merged mining. Once it is active every block names this chain in its
+    // version, whether it carries an auxiliary proof of work or not. That is
+    // what stops a block of this chain from being used as the parent in the
+    // proof of another one.
+    if (nHeight >= consensusParams.AuxpowStartHeight) {
+        if (block.GetChainId() != consensusParams.nAuxpowChainId) {
+            return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "bad-chain-id", "block version does not carry this chain's id");
+        }
+    } else if (AuxpowHeadersEnabled() && block.IsAuxpow()) {
+        return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "auxpow-too-early", "auxiliary proof of work before its activation height");
+    }
+
     // Check timestamp against prev
     if (block.GetBlockTime() <= pindexPrev->GetMedianTimePast())
         return state.Invalid(BlockValidationResult::BLOCK_INVALID_HEADER, "time-too-old", "block's timestamp is too early");
@@ -4235,8 +4323,21 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
 
     // Check that all transactions are finalized
     for (const auto& tx : block.vtx) {
-        if (!IsFinalTx(*tx, nHeight, nLockTimeCutoff)) {
+        // Lock times that are heights are heights of the chain the starting
+        // balances come from, so that time locks set there keep their meaning.
+        if (!IsFinalTx(*tx, nHeight + chainman.GetConsensus().nHeightOffset, nLockTimeCutoff)) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-nonfinal", "non-final transaction");
+        }
+    }
+
+    // BIP 361 phase A: no new quantum-vulnerable outputs, the coinbase included.
+    if (nHeight >= chainman.GetConsensus().PQPhaseAHeight) {
+        for (const auto& tx : block.vtx) {
+            TxValidationState tx_state;
+            if (!CheckPQPhaseAOutputs(*tx, tx_state)) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, tx_state.GetRejectReason(),
+                                     tx_state.GetDebugMessage() + " in transaction " + tx->GetHash().ToString());
+            }
         }
     }
 
@@ -4268,7 +4369,11 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // large by filling up the coinbase witness, which doesn't change
     // the block hash, so we couldn't mark the block as permanently
     // failed).
-    if (GetBlockWeight(block) > MAX_BLOCK_WEIGHT) {
+    // With a discount for post-quantum witness data the weight depends on
+    // the outputs the block spends, so the exact limit is checked when the
+    // block is connected. Here only its upper bound can be: no byte is
+    // discounted by more than the discount factor.
+    if (GetBlockWeight(block) > int64_t{MAX_BLOCK_WEIGHT} * chainman.GetConsensus().pq_witness_discount) {
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-weight", strprintf("%s : weight limit failed", __func__));
     }
 
@@ -5069,7 +5174,7 @@ void ChainstateManager::LoadExternalBlockFile(
 
     int nLoaded = 0;
     try {
-        BufferedFile blkdat{file_in, 2 * MAX_BLOCK_SERIALIZED_SIZE, MAX_BLOCK_SERIALIZED_SIZE + 8};
+        BufferedFile blkdat{file_in, 2 * uint64_t{MaxBlockSerializedSize()}, uint64_t{MaxBlockSerializedSize()} + 8};
         // nRewind indicates where to resume scanning in case something goes wrong,
         // such as a block fails to deserialize.
         uint64_t nRewind = blkdat.GetPos();
@@ -5091,7 +5196,7 @@ void ChainstateManager::LoadExternalBlockFile(
                 }
                 // read size
                 blkdat >> nSize;
-                if (nSize < 80 || nSize > MAX_BLOCK_SERIALIZED_SIZE)
+                if (nSize < 80 || nSize > MaxBlockSerializedSize())
                     continue;
             } catch (const std::exception&) {
                 // no valid block header found; don't complain
@@ -6242,6 +6347,11 @@ ChainstateManager::ChainstateManager(const util::SignalInterrupt& interrupt, Opt
       m_all_consensus_script_flags{GetAllConsensusScriptFlags(m_options.chainparams.GetConsensus())},
       m_validation_cache{m_options.script_execution_cache_bytes, m_options.signature_cache_bytes}
 {
+    // Signature hashing must follow the chain this manager validates. This
+    // matters for users that never select global chain parameters.
+    SetSighashForkId(m_options.chainparams.GetConsensus().sighash_fork_id);
+    SetAuxpowHeaders(m_options.chainparams.GetConsensus().AuxpowStartHeight != std::numeric_limits<int>::max());
+    SetPQWitnessDiscount(m_options.chainparams.GetConsensus().pq_witness_discount);
 }
 
 ChainstateManager::~ChainstateManager()

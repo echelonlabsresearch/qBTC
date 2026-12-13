@@ -1685,4 +1685,24 @@ bool FinalizeAndExtractPSBT(PartiallySignedTransaction& psbtx, CMutableTransacti
 //! Decode a raw (binary blob) PSBT into a PartiallySignedTransaction
 [[nodiscard]] util::Result<PartiallySignedTransaction> DecodeRawPSBT(std::span<const std::byte> tx_data);
 
+/**
+ * Post-quantum public keys and signatures are carried as proprietary per-input
+ * fields (type 0xFC) under this identifier. The key data of both is the SHA256
+ * hash of the public key.
+ */
+inline const std::string PSBT_PQ_IDENTIFIER{"pqchain"};
+//! Value: the public key. Its size gives the signature algorithm.
+inline constexpr uint64_t PSBT_IN_PQ_PUBKEY{0x00};
+//! Value: the signature, followed by a hash type byte if it is not the default.
+inline constexpr uint64_t PSBT_IN_PQ_SIG{0x01};
+
+using PQFieldMap = std::map<uint256, std::vector<unsigned char>>;
+//! The entries of one of the fields above. Entries that are malformed, or whose
+//! public key does not match its hash, are left out.
+PQFieldMap GetPSBTPQField(const PSBTInput& input, uint64_t subtype);
+//! Add an entry. An entry that is already there is kept.
+void AddPSBTPQField(PSBTInput& input, uint64_t subtype, const uint256& pubkey_hash, std::span<const unsigned char> value);
+//! Whether a script is a post-quantum output (witness v3 or v4 with a 32-byte program).
+bool IsPQOutputScript(const CScript& script);
+
 #endif // BITCOIN_PSBT_H

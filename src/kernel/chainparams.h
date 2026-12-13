@@ -158,6 +158,11 @@ public:
         DeploymentOptions dep_opts{};
         bool fastprune{false};
         bool enforce_bip94{false};
+        /** Post-quantum chain parameters by name (-pqparam=name:value), so
+         *  that every rule of the chain can be exercised on regtest. */
+        std::unordered_map<std::string, int64_t> pq_params{};
+        /** Start from a UTXO snapshot (-pqsnapshot=hash_serialized:base_blockhash). */
+        std::optional<Consensus::GenesisSnapshot> genesis_snapshot{};
     };
 
     struct MainNetOptions {

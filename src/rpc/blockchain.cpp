@@ -3,6 +3,12 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <script/signingprovider.h>
+#include <key_io.h>
+#include <util/moneystr.h>
+#include <policy/feerate.h>
+#include <policy/policy.h>
+#include <rpc/rawtransaction_util.h>
 #include <rpc/blockchain.h>
 #include <rpc/register.h> // IWYU pragma: associated
 
@@ -692,7 +698,7 @@ static RPCMethod getblockheader()
     if (!fVerbose)
     {
         DataStream ssBlock{};
-        ssBlock << pblockindex->GetBlockHeader();
+        ssBlock << WITH_LOCK(::cs_main, return chainman.m_blockman.GetFullBlockHeader(*pblockindex));
         std::string strHex = HexStr(ssBlock);
         return strHex;
     }
@@ -2213,7 +2219,7 @@ static RPCMethod getblockstats()
     ret_all.pushKV("minfeerate", (minfeerate == MAX_MONEY) ? 0 : minfeerate);
     ret_all.pushKV("mintxsize", mintxsize == MAX_BLOCK_SERIALIZED_SIZE ? 0 : mintxsize);
     ret_all.pushKV("outs", outputs);
-    ret_all.pushKV("subsidy", GetBlockSubsidy(pindex.nHeight, chainman.GetParams().GetConsensus()));
+    ret_all.pushKV("subsidy", GetBlockSubsidy(pindex.nHeight + chainman.GetParams().GetConsensus().nHeightOffset, chainman.GetParams().GetConsensus()));
     ret_all.pushKV("swtotal_size", swtotal_size);
     ret_all.pushKV("swtotal_weight", swtotal_weight);
     ret_all.pushKV("swtxs", swtxs);
@@ -2500,6 +2506,135 @@ static RPCMethod scantxoutset()
     } else {
         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Invalid action '%s'", action));
     }
+    return result;
+},
+    };
+}
+
+/** Most inputs claimcoins puts into one transaction, to keep it relayable. */
+static constexpr size_t MAX_CLAIM_INPUTS{500};
+
+static RPCMethod claimcoins()
+{
+    return RPCMethod{
+        "claimcoins",
+        "Find every unspent output the given descriptors control, including balances this chain started with,\n"
+        "and build a signed transaction that moves them to one address.\n"
+        "The transaction is returned, not sent: check it and broadcast it with sendrawtransaction.\n"
+        "The private keys are used for signing only. They are not stored.\n",
+        {
+            {"descriptors", RPCArg::Type::ARR, RPCArg::Optional::NO, "Descriptors with private keys, as for scantxoutset",
+                {
+                    {"descriptor", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "An output descriptor"},
+                    {"", RPCArg::Type::OBJ, RPCArg::Optional::OMITTED, "An object with output descriptor and metadata",
+                        {
+                            {"desc", RPCArg::Type::STR, RPCArg::Optional::NO, "An output descriptor"},
+                            {"range", RPCArg::Type::RANGE, RPCArg::Default{1000}, "The range of HD chain indexes to explore (either end or [begin,end])"},
+                        }},
+                },
+                RPCArgOptions{.oneline_description = "[descriptors]"}},
+            {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "The address to move the coins to. A post-quantum address (see getpqaddress) is recommended."},
+            {"fee_rate", RPCArg::Type::AMOUNT, RPCArg::Default{1}, "Fee rate in sat/vB"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::STR_HEX, "hex", /*optional=*/true, "The signed transaction, if any coins were found"},
+                {RPCResult::Type::STR_HEX, "txid", /*optional=*/true, "Its transaction id"},
+                {RPCResult::Type::BOOL, "complete", "Whether every input is signed"},
+                {RPCResult::Type::NUM, "inputs", "Number of outputs the transaction spends"},
+                {RPCResult::Type::NUM, "remaining", "Outputs found that did not fit; call again after this transaction confirms"},
+                {RPCResult::Type::STR_AMOUNT, "amount", "Amount the address receives"},
+                {RPCResult::Type::STR_AMOUNT, "fee", "Fee the transaction pays"},
+                {RPCResult::Type::ARR, "errors", /*optional=*/true, "Inputs that could not be signed",
+                    {{RPCResult::Type::OBJ, "", "As for signrawtransactionwithkey", {}, {.skip_type_check = true}}}},
+            },
+        },
+        RPCExamples{
+            HelpExampleCli("claimcoins", "\"[\\\"wpkh(<WIF key>)\\\"]\" \"address\"")
+        },
+        [&](const RPCMethod& self, const JSONRPCRequest& request) -> UniValue
+{
+    const CTxDestination destination{DecodeDestination(request.params[1].get_str())};
+    if (!IsValidDestination(destination)) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
+    const CFeeRate fee_rate{request.params[2].isNull() ? CFeeRate{1000} : CFeeRate{AmountFromValue(request.params[2], /*decimals=*/3), /*virtual_bytes=*/1000}};
+
+    FlatSigningProvider provider;
+    std::set<CScript> needles;
+    for (const UniValue& scanobject : request.params[0].get_array().getValues()) {
+        for (CScript& script : EvalDescriptorStringOrObject(scanobject, provider, /*expand_priv=*/true)) {
+            needles.emplace(std::move(script));
+        }
+    }
+    if (provider.keys.empty()) throw JSONRPCError(RPC_INVALID_PARAMETER, "The descriptors contain no private keys");
+
+    CoinsViewScanReserver reserver;
+    if (!reserver.reserve()) throw JSONRPCError(RPC_INVALID_PARAMETER, "A scan of the UTXO set is already in progress");
+    std::map<COutPoint, Coin> found;
+    g_should_abort_scan = false;
+    int64_t count{0};
+    std::unique_ptr<CCoinsViewCursor> cursor;
+    NodeContext& node = EnsureAnyNodeContext(request.context);
+    {
+        ChainstateManager& chainman = EnsureChainman(node);
+        LOCK(cs_main);
+        Chainstate& active_chainstate = chainman.ActiveChainstate();
+        active_chainstate.ForceFlushStateToDisk(/*wipe_cache=*/false);
+        cursor = CHECK_NONFATAL(active_chainstate.CoinsDB().Cursor());
+    }
+    if (!FindScriptPubKey(g_scan_progress, g_should_abort_scan, count, cursor.get(), needles, found, node.rpc_interruption_point)) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Scan aborted");
+    }
+
+    UniValue result(UniValue::VOBJ);
+    if (found.empty()) {
+        result.pushKV("complete", false);
+        result.pushKV("inputs", 0);
+        result.pushKV("remaining", 0);
+        result.pushKV("amount", ValueFromAmount(0));
+        result.pushKV("fee", ValueFromAmount(0));
+        return result;
+    }
+
+    // Largest first, so that a wallet with more outputs than fit moves most of its value first.
+    std::vector<std::pair<COutPoint, Coin>> sorted(found.begin(), found.end());
+    std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second.out.nValue > b.second.out.nValue; });
+    const size_t remaining{sorted.size() > MAX_CLAIM_INPUTS ? sorted.size() - MAX_CLAIM_INPUTS : 0};
+    sorted.resize(sorted.size() - remaining);
+
+    CMutableTransaction mtx;
+    std::map<COutPoint, Coin> coins;
+    CAmount total{0};
+    for (const auto& [outpoint, coin] : sorted) {
+        mtx.vin.emplace_back(outpoint);
+        coins.emplace(outpoint, coin);
+        total += coin.out.nValue;
+    }
+    mtx.vout.emplace_back(total, GetScriptForDestination(destination));
+
+    // Sign once to learn the size, then again with the fee taken out.
+    UniValue sign_result(UniValue::VOBJ);
+    SignTransaction(mtx, &provider, coins, UniValue::VNULL, sign_result);
+    const CAmount fee{fee_rate.GetFee(GetVirtualTransactionSize(CTransaction{mtx}))};
+    if (total - fee < GetDustThreshold(mtx.vout[0], CFeeRate{DUST_RELAY_TX_FEE})) {
+        throw JSONRPCError(RPC_MISC_ERROR, strprintf("The coins found (%s) do not cover the fee (%s)", FormatMoney(total), FormatMoney(fee)));
+    }
+    mtx.vout[0].nValue = total - fee;
+    for (CTxIn& txin : mtx.vin) {
+        txin.scriptSig.clear();
+        txin.scriptWitness = CScriptWitness{};
+    }
+    sign_result = UniValue(UniValue::VOBJ);
+    SignTransaction(mtx, &provider, coins, UniValue::VNULL, sign_result);
+
+    result.pushKV("hex", sign_result["hex"].get_str());
+    result.pushKV("txid", CTransaction{mtx}.GetHash().GetHex());
+    result.pushKV("complete", sign_result["complete"].get_bool());
+    result.pushKV("inputs", mtx.vin.size());
+    result.pushKV("remaining", remaining);
+    result.pushKV("amount", ValueFromAmount(total - fee));
+    result.pushKV("fee", ValueFromAmount(fee));
+    if (sign_result.exists("errors")) result.pushKV("errors", sign_result["errors"]);
     return result;
 },
     };
@@ -3674,6 +3809,7 @@ void RegisterBlockchainRPCCommands(CRPCTable& t)
         {"blockchain", &verifychain},
         {"blockchain", &preciousblock},
         {"blockchain", &scantxoutset},
+        {"blockchain", &claimcoins},
         {"blockchain", &scanblocks},
         {"blockchain", &getdescriptoractivity},
         {"blockchain", &getblockfilter},

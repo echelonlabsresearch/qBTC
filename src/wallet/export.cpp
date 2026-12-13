@@ -22,7 +22,9 @@ util::Expected<std::vector<WalletDescInfo>, std::string> ExportDescriptors(const
     for (const auto& spk_man : wallet.GetAllScriptPubKeyMans()) {
         const auto desc_spk_man = dynamic_cast<DescriptorScriptPubKeyMan*>(spk_man);
         if (!desc_spk_man) {
-            return util::Unexpected{"Unexpected ScriptPubKey manager type."};
+            // post-quantum keys are not expressed as descriptors; they are stored
+            // in the wallet database and are not part of this listing.
+            continue;
         }
         LOCK(desc_spk_man->cs_desc_man);
         const auto& wallet_descriptor = desc_spk_man->GetWalletDescriptor();

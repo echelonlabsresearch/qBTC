@@ -1,0 +1,163 @@
+<pre>
+  BIP: TBD
+  Layer: Consensus (soft fork)
+  Title: Post-Quantum Witness Version 3 Key-Path Spending (ML-DSA-65 or SLH-DSA-SHA2-128s)
+  Authors: Echelon Labs Research
+  Status: Draft
+  Type: Standards Track
+  Created: 2026-03-31
+  License: BSD-3-Clause
+  Requires: 141, 350
+</pre>
+
+== Abstract ==
+
+A new output type, spendable only with a post-quantum signature: ML-DSA-65 or SLH-DSA-SHA2-128s, whichever the key holder chose when making the key. The output commits to the public key via SHA-256; the key itself is shown only at spend, and its size says which algorithm it belongs to. Validation is a fixed structural check plus one call to that algorithm's verifier. The Script interpreter is not entered. Soft fork, witness version 3. Scope is deliberately narrow: protect newly-created coins. Migration of existing UTXOs is left to separate proposals.
+
+== Copyright ==
+
+3-clause BSD.
+
+== Motivation ==
+
+Shor's algorithm breaks secp256k1 in polynomial time on a large enough quantum computer. Nobody knows when such a machine arrives. Nobody knows whether it arrives in public or in private first. What we do know is that upgrading Bitcoin takes years and that a number of coins already have their public keys on-chain and can never be made safe without moving them.
+
+Coins locked to P2PK and Taproot outputs expose their keys the moment they are received. Coins on reused hashed-key addresses expose their keys the first time they are spent. An attacker with a quantum computer and a copy of the chain can take all of them.
+
+Coins on fresh hashed-key addresses are different. Their keys are not on-chain. They are safe as long as the hash function holds and as long as their owner doesn't spend carelessly. That is the shape of address we want: one whose security does not rest on a primitive that Shor can break.
+
+This BIP defines that shape. Nothing else. Not migration, not sunset, not emergency response. Those are separate fights. The first step is to have the destination ready.
+
+== How It Works ==
+
+An output under these rules has a 34-byte scriptPubKey: <code>OP_3</code> followed by a 32-byte push. The 32 bytes are SHA-256 of a public key, of either algorithm. Nothing in the output says which. The address is bech32m, same as Taproot. On mainnet it starts with <code>bc1r</code>.
+
+To spend, you put two things in the witness. A signature, and a public key. For ML-DSA-65 the key is 1952 bytes and the signature 3309 (or 3310 if you want a non-default sighash byte tacked on the end). For SLH-DSA-SHA2-128s the key is 32 bytes and the signature 7856 (or 7857). An optional annex can follow as a third item, tagged as in Taproot. That is the entire witness.
+
+A node validating the spend checks that the witness has the right shape, that SHA-256 of the public key equals the 32-byte program in the output, that the public key has the size of one of the two algorithms, that the signature size is one of the two legal values for that algorithm, and that the trailing hash-type byte (if there is one) isn't zero: a signature of the bare size already means default hash type, so one that is a byte longer and ends in <code>0x00</code> is a malleable duplicate and is rejected. Then it computes a sighash and calls the verifier of the key's algorithm.
+
+That's the whole rule. No opcodes. No stack gymnastics. No script length limits to worry about. Witness-program recognition happens in the same code path as Taproot and SegWit, but no script execution step is invoked for this spend type.
+
+== Why This Way ==
+
+The obvious alternative is a new opcode under Tapscript, something like <code>CHECKSIG_ML_DSA</code>. It doesn't fit. ML-DSA signatures are 3309 bytes; Tapscript's stack element limit is 520. Tapscript weight accounting is tuned for 64-byte Schnorr signatures; a 3-kilobyte stack item plays havoc with it. Both problems need their own consensus changes. Meanwhile BIP 141 already gave us witness versions as the clean slot for this kind of thing. We use it.
+
+Key-path only, no script. Adding a full script system to a new witness version is a second BIP, not this one. A leaf-version extension can come later the same way BIP 342 extended BIP 341. What matters now is that the rule set is small and that two independent implementations can agree on it on every input.
+
+Commit to SHA-256 of the pubkey, not the pubkey itself. A 1952-byte key in the scriptPubKey would bloat the UTXO set. A 32-byte commitment is the same footprint as P2WSH or P2TR. Store-now-decrypt-later is also easier to shrug off when the unspent output reveals nothing but a hash.
+
+Two algorithms, chosen per key. ML-DSA-65 is the default: the smallest spend of the two and fast to sign. SLH-DSA-SHA2-128s is the alternative for holders who would rather not depend on lattice assumptions at all: its security rests on SHA-256 alone, which Bitcoin already depends on everywhere else. It costs a 7856-byte signature, a lower security category (1, against 3) and signing that takes on the order of a second. The other SLH-DSA parameter sets run from 16 to 50 kilobytes per signature and were left out. The algorithm is read off the public key's size rather than a tag byte or a second witness version: the two key sizes differ, so no tag is needed, the program stays a plain hash of the key, and an unspent output does not reveal which assumption protects it. Among the lattice options, Falcon (FN-DSA) uses floating point, which makes cross-platform determinism and side-channel resistance an open question for consensus code. ML-DSA-44 has a thinner security margin than is prudent for coins with decades-long lifetimes. ML-DSA-87 costs about 40% more witness weight for marginal benefit. Level 3 is the middle, and the middle is right.
+
+No hybrid schemes. Doubling up with ECDSA inside the same witness doubles the complexity and the size. The quantum-safe half is what carries the security; the classical half adds nothing a sufficiently-reviewed lattice implementation doesn't already give you.
+
+== Consensus Rules ==
+
+Apply when the new script-verification flag is set; absent the flag, v3 outputs remain anyone-can-spend, which is the BIP 141 default for any reserved witness version.
+
+The spending input's witness stack is read. Empty stack fails. If the stack has exactly three elements and the last one is non-empty and starts with <code>0x50</code>, it is the annex; remove it, compute its hash as <code>SHA-256(compact_size(len) || annex)</code> per BIP 341, remember the hash for the sighash. After annex removal the stack has exactly two items, or the spend fails. The annex is recognised by position as well as by its tag because, unlike in Taproot, the last element of an annex-free witness is a public key, and about one ML-DSA public key in 256 begins with <code>0x50</code>. A two-element witness is therefore never read as having an annex.
+
+The second item is the public key. 1952 bytes exactly (ML-DSA-65) or 32 bytes exactly (SLH-DSA-SHA2-128s); its size selects the algorithm for the rest of the check. <code>SHA-256</code> of it must equal the 32-byte witness program. Either condition failing is a consensus error.
+
+The first item is the signature. With S the signature size of the key's algorithm (3309 for ML-DSA-65, 7856 for SLH-DSA-SHA2-128s), it is S or S+1 bytes. S means default sighash type. S+1 means the last byte is the hash type; that byte must not be zero, and must be one of <code>0x01</code>, <code>0x02</code>, <code>0x03</code>, <code>0x81</code>, <code>0x82</code>, <code>0x83</code>.
+
+With the hash type known, compute the sighash and call the verifier of the key's algorithm on (signature, sighash, pubkey), with an empty context string. The sighash is the same for both algorithms. If it returns false, the spend fails.
+
+Five dedicated script errors cover the five ways to fail: wrong pubkey size, pubkey doesn't match the program, wrong signature size, bad hash type, signature doesn't verify.
+
+No script execution step is invoked for this spend type. No stack to maintain, no opcode dispatch.
+
+== The Sighash ==
+
+A single tagged hash. Tag is <code>"PQSighash"</code>. The hasher is initialised with <code>SHA-256("PQSighash") || SHA-256("PQSighash")</code>.
+
+Into the hasher goes, in order: an epoch byte (<code>0x01</code>); the hash type; the transaction's version and locktime. Then, unless ANYONECANPAY is set, the four per-transaction single-SHA-256 hashes from BIP 341 (prevouts, amounts, scripts, sequences). Then, if the hash type's low bits aren't SIGHASH_NONE or SIGHASH_SINGLE, the outputs hash. Then a spend-type byte: <code>(3 << 1) | annex_present</code>, which is either <code>0x06</code> or <code>0x07</code>. Then, under ANYONECANPAY, the spending input's outpoint followed by the spent output (amount and scriptPubKey, serialised the same way BIP 341 serialises it) followed by the sequence; otherwise, the spending input's index as a uint32. If an annex is present, its hash. Under SIGHASH_SINGLE, the SHA-256 of the single matching output (or fail if there is none).
+
+Finalise the hasher. 32 bytes out.
+
+Field ordering and conditional inclusion are pinned by the reference implementation and the test vectors. Those are authoritative.
+
+The four per-transaction hashes are single-SHA-256 and are identical to the BIP 341 definitions. That's deliberate: they don't care which witness version consumes them, so we don't pay to recompute them. The PQ sighash and the Taproot sighash are still distinct (different tag, different epoch byte, different spend-type), and a signature under one scheme cannot be mistaken for a signature under the other. Three different markers keep them apart. Any one of them is enough; three is belt and braces.
+
+== Activation ==
+
+Soft fork, BIP 9. Bit, start time, timeout, threshold: not fixed here. Those belong with the activation proposal, not with the rule proposal. On regtest the rules can be always-active to make testing straightforward. Testnet and signet use a real signalling schedule.
+
+Before activation, v3 outputs are anyone-can-spend under consensus. After activation, upgraded nodes enforce the rules above and produce blocks accordingly; non-upgraded nodes continue to accept what they accepted before, because the new rules are a subset of old behaviour. That is the soft-fork property.
+
+== Policy ==
+
+Two-item stack after annex. Anything else is non-standard after activation, even though consensus will reject it anyway; policy rejects it first, in the mempool, for cleaner relay. Annexes are non-standard too, same as Taproot: valid under consensus, not relayed by default, reserved for future use.
+
+Before activation, consensus treats v3 spends according to BIP 141's forward-compatibility rules; relay policy is implementation-specific. Nothing about consensus changes before activation.
+
+== Implementation Notes ==
+
+Informative. A conforming consensus implementation can be organised however the implementers prefer; what follows is guidance for somebody doing this in Bitcoin Core.
+
+'''The primitive.''' ML-DSA-65 KeyGen, Sign, and Verify from FIPS 204, and SLH-DSA-SHA2-128s KeyGen, Sign, and Verify from FIPS 205 (the pure variants, not the pre-hash ones). Three choices for where the code comes from: an external library like <code>liboqs</code>, a vendored copy of the FIPS reference code, or an independent implementation. Any of them works if the code is deterministic across platforms, constant-time with respect to secret data, and reproducible under a deterministic build. For consensus use, pin it; don't track whatever version happens to be installed.
+
+'''The validator.''' The function that dispatches by witness version already exists; add a branch for version 3, 32-byte program. That branch does the structural check and calls a new method on the signature checker, call it <code>CheckPQSignature</code>, the same shape as the existing Schnorr and ECDSA methods. That method extracts the hash type, computes the sighash, calls the verifier, returns the appropriate script error on failure.
+
+'''The sighash.''' A templated function over <code>CTransaction</code> and <code>CMutableTransaction</code>, same pattern as <code>SignatureHashSchnorr</code>. It walks the fields in the order above, writes each to the tagged hasher, returns the digest.
+
+'''The precompute.''' The predicate that decides whether to populate BIP 341 hashes needs one extension: a scriptPubKey that starts with <code>OP_3</code> and has 32 bytes of program triggers it, same way <code>OP_1</code> already does. The cache itself is unchanged.
+
+'''The signature cache.''' A third domain byte for PQ, separate from the <code>'E'</code> and <code>'S'</code> used for ECDSA and Schnorr. Otherwise the cache shape is the same.
+
+'''The deployment.''' One new entry in the deployment enum, one new script-verify flag. The block-validation code sets the flag when the deployment is active at the block's height; the mempool treats the flag as set once the deployment is active or will be at the next block. Five new script errors.
+
+'''The wallet.''' PQ keys owned per-wallet, not globally. Encrypted under the wallet's master key when the wallet is encrypted. Stored in memory under the same secure-allocator discipline as classical secret keys. Persisted in the wallet database under a dedicated record type, with a separate record type for the encrypted form. A <code>ScriptPubKeyMan</code> subclass reports ownership, provides signing, and participates in balance tracking. An RPC to generate a new address; an RPC to sign raw transactions with PQ inputs until the existing signing RPCs can handle them. Descriptors and PSBT are separate work.
+
+A prototype doesn't need the wallet integration clean from day one. A consensus validator and an end-to-end test suite are enough to prove the design works. The wallet piece can land after.
+
+== Testing ==
+
+Three layers.
+
+'''The primitive.''' Run against NIST's FIPS 204 test vectors. Round-trip: generate, sign, verify, mutate, verify again. Check that legitimate signatures verify and that mutations don't.
+
+'''The protocol.''' Known-answer sighash vectors covering every hash type, with and without annex. Negative witness-program tests for every failure path: wrong sizes, hash mismatch, bad hash type, bad signature, wrong stack count, superfluous zero trailer.
+
+'''The integration.''' A regtest functional test that runs the full lifecycle: generate address, fund, spend, mine, propagate, confirm on a second node. Same test with negative cases. Cross-input transactions combining a PQ input with a P2WPKH input and a Taproot input, to confirm that the precompute reuse doesn't contaminate anything. A reorg test: invalidate the block containing a PQ spend, verify the transaction returns to the mempool, reconsider, verify it ends up back in the chain.
+
+BIP 9 activation is harder to cover in a plain regtest, which runs with the rule always-active. A separate test with shortened signalling periods exercises the state machine.
+
+Fuzz the sighash function, the validator, and the verifier. No panics, no assertions firing, no OOB access.
+
+Cross-client interoperability is a standard this proposal should meet. Publish the vectors. Another implementation checks that it agrees.
+
+== Backwards Compatibility ==
+
+Additive. Witness version 3 was already reserved by BIP 141 as an upgrade slot. Non-upgraded nodes accept v3 spends as anyone-can-spend. After activation the upgraded majority enforces the new rules; the set of valid blocks shrinks, never grows. No existing output is reclassified and no existing transaction shape is invalidated. New transactions that attempt to spend a v3 output without a valid PQ witness are, post-activation, invalid to upgraded nodes and excluded from the majority chain; old nodes keep seeing them as anyone-can-spend, which is the soft-fork property rather than a compatibility break. The wire format is unchanged.
+
+== Security ==
+
+The premise is Shor. A quantum computer that breaks secp256k1 does not, under current understanding, break ML-DSA-65 or SLH-DSA. The new destination holds against the adversary this BIP is addressed to.
+
+Premise caveats. A break of the lattice problems underlying ML-DSA, from any direction, invalidates every output held by an ML-DSA key; outputs held by SLH-DSA keys are unaffected, and that independence is the reason the second algorithm exists. It is not a hybrid: each key is protected by one algorithm only, and an output's algorithm cannot be changed without spending it. SLH-DSA-SHA2-128s in turn targets NIST category 1, a thinner margin than ML-DSA-65's category 3, and stands or falls with SHA-256. A side channel or timing leak in the implementation can burn a key while the math is still sound. A bug in the verifier that admits malformed signatures can burn the coin. None of this is special to post-quantum cryptography; it applies to every signature scheme Bitcoin has shipped. What is different about ML-DSA is that it is newer, less-deployed, and implemented in fewer thoroughly-reviewed codebases than ECDSA or Schnorr. Early, conservative deployment is how that gap closes.
+
+Rejecting the redundant <code>0x00</code> trailer removes an otherwise trivial alternate encoding of the same signature semantics. General witness malleability still depends on the ML-DSA encoding being canonical and on the annex handling in policy; that is a separate question from the hashtype rule here.
+
+Address reuse exposes the public key in the first spend. The key itself buys the adversary nothing under the threat model here, so reuse is not a quantum problem. It remains a privacy problem, same as it always was.
+
+ML-DSA verification is materially slower than Schnorr on current hardware; implementations should benchmark worst-case block validation cost and may require an additional policy or consensus accounting mechanism if weight alone proves insufficient. A deployment that ships without a reasoned answer to this is not ready.
+
+== Known Gaps ==
+
+No second implementation yet. That needs to happen before any serious activation conversation.
+
+No descriptor support. PSBT support uses two proprietary per-input fields (type <code>0xFC</code>, identifier <code>pqchain</code>; subtype 0: public key, subtype 1: signature; key data: SHA-256 of the public key) rather than assigned field types. Both need small companion BIPs: extensions to BIP 380 and BIP 174 respectively.
+
+Migration of existing UTXOs is not in scope here and is genuinely hard. The point of shipping this BIP first is that every migration argument afterwards begins with the destination already deployed.
+
+The dependency question: liboqs pinned and reviewed, liboqs partially vendored, or an independent FIPS 204 implementation. Each has costs. The community picks.
+
+Activation parameters are not fixed here. They belong with activation.
+
+== Reference Implementation ==
+
+A branch against Bitcoin Core. Consensus rules, prototype wallet, minimal RPCs, functional test suite. Deviations from the guidance above are documented in the branch and are targets for cleanup before any upstream attempt.
+
+== Acknowledgments ==
+
+TBD.

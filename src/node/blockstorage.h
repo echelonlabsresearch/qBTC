@@ -100,7 +100,10 @@ class BlockTreeDB : public CDBWrapper
 {
 public:
     using CDBWrapper::CDBWrapper;
-    void WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo);
+    void WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo,
+                        const std::map<uint256, std::shared_ptr<const CAuxPow>>& auxpows = {});
+    /** Read the auxiliary proof of work stored for a block, if there is one. */
+    std::shared_ptr<const CAuxPow> ReadAuxpow(const uint256& block_hash);
     bool ReadBlockFileInfo(int nFile, CBlockFileInfo& info);
     bool ReadLastBlockFile(int& nFile);
     void WriteReindexing(bool fReindexing);
@@ -310,6 +313,11 @@ protected:
     /** Dirty block index entries. */
     std::set<CBlockIndex*> m_dirty_blockindex;
 
+    /** Auxiliary proofs of work of headers that are not written to the block
+     *  tree database yet. The block index itself only keeps the 80 header
+     *  bytes; the proofs are needed again when headers are served to peers. */
+    std::map<uint256, std::shared_ptr<const CAuxPow>> m_dirty_auxpow GUARDED_BY(::cs_main);
+
     /** Dirty block file entries. */
     std::set<int> m_dirty_fileinfo;
 
@@ -368,6 +376,9 @@ public:
     void ScanAndUnlinkAlreadyPrunedFiles() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     CBlockIndex* AddToBlockIndex(const CBlockHeader& block, CBlockIndex*& best_header) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** The header of a block as it was received, including its auxiliary
+     *  proof of work on a merge-mined chain. */
+    CBlockHeader GetFullBlockHeader(const CBlockIndex& index) const EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** Create a new block index entry for a given block hash */
     CBlockIndex* InsertBlockIndex(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 

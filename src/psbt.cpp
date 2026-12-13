@@ -5,6 +5,8 @@
 #include <psbt.h>
 
 #include <common/types.h>
+#include <crypto/pqsig.h>
+#include <crypto/sha256.h>
 #include <node/types.h>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
@@ -264,6 +266,60 @@ bool PartiallySignedTransaction::AddOutput(const PSBTOutput& psbtout)
     return true;
 }
 
+namespace {
+/** The proprietary key of a post-quantum field: type, identifier, subtype, key data. */
+std::vector<unsigned char> PQFieldKey(uint64_t subtype, std::span<const unsigned char> keydata)
+{
+    std::vector<unsigned char> key;
+    VectorWriter writer{key, 0};
+    WriteCompactSize(writer, PSBT_IN_PROPRIETARY);
+    writer << std::vector<unsigned char>{PSBT_PQ_IDENTIFIER.begin(), PSBT_PQ_IDENTIFIER.end()};
+    WriteCompactSize(writer, subtype);
+    writer << keydata;
+    return key;
+}
+
+bool IsPQField(const PSBTProprietary& entry)
+{
+    return std::ranges::equal(entry.identifier, PSBT_PQ_IDENTIFIER) && (entry.subtype == PSBT_IN_PQ_PUBKEY || entry.subtype == PSBT_IN_PQ_SIG);
+}
+} // namespace
+
+PQFieldMap GetPSBTPQField(const PSBTInput& input, uint64_t subtype)
+{
+    PQFieldMap result;
+    const std::vector<unsigned char> prefix{PQFieldKey(subtype, {})};
+    for (const PSBTProprietary& entry : input.m_proprietary) {
+        if (!IsPQField(entry) || entry.subtype != subtype) continue;
+        if (entry.key.size() != prefix.size() + 32 || !std::equal(prefix.begin(), prefix.end(), entry.key.begin())) continue;
+        const uint256 pubkey_hash{std::span{entry.key}.last(32)};
+        if (subtype == PSBT_IN_PQ_PUBKEY) {
+            uint256 hash;
+            CSHA256().Write(entry.value.data(), entry.value.size()).Finalize(hash.begin());
+            if (hash != pubkey_hash || !pqsig::AlgoFromPubKeySize(entry.value.size())) continue;
+        }
+        result.emplace(pubkey_hash, entry.value);
+    }
+    return result;
+}
+
+void AddPSBTPQField(PSBTInput& input, uint64_t subtype, const uint256& pubkey_hash, std::span<const unsigned char> value)
+{
+    PSBTProprietary entry;
+    entry.identifier.assign(PSBT_PQ_IDENTIFIER.begin(), PSBT_PQ_IDENTIFIER.end());
+    entry.subtype = subtype;
+    entry.key = PQFieldKey(subtype, pubkey_hash);
+    entry.value.assign(value.begin(), value.end());
+    input.m_proprietary.insert(std::move(entry));
+}
+
+bool IsPQOutputScript(const CScript& script)
+{
+    int version;
+    std::vector<unsigned char> program;
+    return script.IsWitnessProgram(version, program) && (version == 3 || version == 4) && program.size() == 32;
+}
+
 bool PSBTInput::GetUTXO(CTxOut& utxo) const
 {
     if (non_witness_utxo) {
@@ -302,6 +358,8 @@ void PSBTInput::FillSignatureData(SignatureData& sigdata) const
     }
 
     sigdata.signatures.insert(partial_sigs.begin(), partial_sigs.end());
+    sigdata.pq_pubkeys = GetPSBTPQField(*this, PSBT_IN_PQ_PUBKEY);
+    sigdata.pq_sigs = GetPSBTPQField(*this, PSBT_IN_PQ_SIG);
     if (!redeem_script.empty()) {
         sigdata.redeem_script = redeem_script;
     }
@@ -358,6 +416,7 @@ void PSBTInput::FromSignatureData(const SignatureData& sigdata)
         hd_keypaths.clear();
         redeem_script.clear();
         witness_script.clear();
+        std::erase_if(m_proprietary, IsPQField);
 
         if (!sigdata.scriptSig.empty()) {
             final_script_sig = sigdata.scriptSig;
@@ -369,6 +428,10 @@ void PSBTInput::FromSignatureData(const SignatureData& sigdata)
     }
 
     partial_sigs.insert(sigdata.signatures.begin(), sigdata.signatures.end());
+    // Replace rather than add: the signer removes signatures that are not valid.
+    std::erase_if(m_proprietary, IsPQField);
+    for (const auto& [hash, pubkey] : sigdata.pq_pubkeys) AddPSBTPQField(*this, PSBT_IN_PQ_PUBKEY, hash, pubkey);
+    for (const auto& [hash, sig] : sigdata.pq_sigs) AddPSBTPQField(*this, PSBT_IN_PQ_SIG, hash, sig);
     if (redeem_script.empty() && !sigdata.redeem_script.empty()) {
         redeem_script = sigdata.redeem_script;
     }
@@ -640,6 +703,17 @@ std::optional<PrecomputedTransactionData> PrecomputePSBTData(const PartiallySign
     return txdata;
 }
 
+/** Whether a post-quantum signature has the given hash type byte, or none. */
+static bool PQSigHasHashType(const std::vector<unsigned char>& sig, std::optional<int> hash_type)
+{
+    for (const pqsig::Algo algo : pqsig::ALL_ALGOS) {
+        const size_t size{pqsig::GetSizes(algo).sig};
+        if (!hash_type && sig.size() == size) return true;
+        if (hash_type && sig.size() == size + 1 && sig.back() == *hash_type) return true;
+    }
+    return false;
+}
+
 util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, PartiallySignedTransaction& psbt, int index, const PrecomputedTransactionData* txdata, const common::PSBTFillOptions& options,  SignatureData* out_sigdata)
 {
     PSBTInput& input = psbt.inputs.at(index);
@@ -676,18 +750,24 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
         // When we're taking our information from a witness UTXO, we can't verify it is actually data from
         // the output being spent. This is safe in case a witness signature is produced (which includes this
         // information directly in the hash), but not for non-witness signatures. Remember that we require
-        // a witness signature in this situation.
-        require_witness_sig = true;
+        // a witness signature in this situation. On a chain with a sighash fork id every
+        // signature commits to the amount and script of the output it spends, so the
+        // requirement does not apply there. This is what lets outputs from the chain's
+        // starting balances, whose transactions do not exist here, be signed.
+        require_witness_sig = !GetSighashForkId().has_value();
     } else {
         return util::Unexpected{PSBTError::MISSING_INPUTS};
     }
+
+    // Post-quantum outputs use the default sighash type, as taproot outputs do.
+    const bool default_sighash_output{utxo.scriptPubKey.IsPayToTaproot() || IsPQOutputScript(utxo.scriptPubKey)};
 
     // Get the sighash type
     // If both the field and the parameter are provided, they must match
     // If only the parameter is provided, use it and add it to the PSBT if it is other than SIGHASH_DEFAULT
     // for all input types, and not SIGHASH_ALL for non-taproot input types.
     // If neither are provided, use SIGHASH_DEFAULT if it is taproot, and SIGHASH_ALL for everything else.
-    int sighash{options.sighash_type.value_or(utxo.scriptPubKey.IsPayToTaproot() ? SIGHASH_DEFAULT : SIGHASH_ALL)};
+    int sighash{options.sighash_type.value_or(default_sighash_output ? SIGHASH_DEFAULT : SIGHASH_ALL)};
 
     // For user safety, the desired sighash must be provided if the PSBT wants something other than the default set in the previous line.
     if (input.sighash_type && input.sighash_type != sighash) {
@@ -696,7 +776,7 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
     // Set the PSBT sighash field when sighash is not DEFAULT or ALL
     // DEFAULT is allowed for non-taproot inputs since DEFAULT may be passed for them (e.g. the psbt being signed also has taproot inputs)
     // Note that signing already aliases DEFAULT to ALL for non-taproot inputs.
-    if (utxo.scriptPubKey.IsPayToTaproot() ? sighash != SIGHASH_DEFAULT :
+    if (default_sighash_output ? sighash != SIGHASH_DEFAULT :
                                             (sighash != SIGHASH_DEFAULT && sighash != SIGHASH_ALL)) {
         input.sighash_type = sighash;
     }
@@ -709,7 +789,13 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
         for (const auto& [_, sig] : input.m_tap_script_sigs) {
             if (sig.size() != 64) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
         }
+        for (const auto& [_, sig] : sigdata.pq_sigs) {
+            if (!PQSigHasHashType(sig, std::nullopt)) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
+        }
     } else {
+        for (const auto& [_, sig] : sigdata.pq_sigs) {
+            if (!PQSigHasHashType(sig, sighash)) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
+        }
         if (!input.m_tap_key_sig.empty() && (input.m_tap_key_sig.size() != 65 || input.m_tap_key_sig.back() != sighash)) {
             return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
         }
@@ -717,7 +803,9 @@ util::Expected<void, PSBTError> SignPSBTInput(const SigningProvider& provider, P
             if (sig.size() != 65 || sig.back() != sighash) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
         }
         for (const auto& [_, sig] : input.partial_sigs) {
-            if (sig.second.back() != sighash) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
+            // ECDSA signatures carry the fork id flag on a chain that has one.
+            const int fork_flag{GetSighashForkId() ? SIGHASH_FORKID : 0};
+            if (sig.second.back() != (sighash | fork_flag)) return util::Unexpected{PSBTError::SIGHASH_MISMATCH};
         }
     }
 

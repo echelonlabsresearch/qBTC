@@ -1,79 +1,85 @@
-Bitcoin Core integration/staging tree
-=====================================
+qBTC: a post-quantum fork of Bitcoin
+====================================
 
-https://bitcoincore.org
+qBTC is a fork of Bitcoin Core that defines a separate proof-of-work chain on
+which Bitcoin balances can be claimed and moved to post-quantum signatures.
 
-For an immediately usable, binary version of the Bitcoin Core software, see
-https://bitcoincore.org/en/download/.
+**Status: experimental.** The code has been exercised on regtest only. No
+network is defined, the consensus changes have had no independent review, and
+the post-quantum signature library has not been audited for this use. Do not
+use it with real funds.
 
-What is Bitcoin Core?
----------------------
+Read the whitepaper: [doc/pq-whitepaper.pdf](doc/pq-whitepaper.pdf)
+(source: [doc/pq-whitepaper.tex](doc/pq-whitepaper.tex)).
 
-Bitcoin Core connects to the Bitcoin peer-to-peer network to download and fully
-validate blocks and transactions. It also includes a wallet and graphical user
-interface, which can be optionally built.
+What it does
+------------
 
-Further information about Bitcoin Core is available in the [doc folder](/doc).
+* **Starting balances.** The chain starts from a commitment to Bitcoin's
+  unspent output set at a chosen block. Outputs keep their scripts, so the keys
+  that control them on Bitcoin control them here.
+* **Replay protection.** A fork identifier in every signature hash makes
+  signatures of the two chains mutually invalid.
+* **Post-quantum outputs.** Two new output types: witness version 3 (key hash)
+  and witness version 4 (script hash, with multisignature and timelocks). Each
+  key uses ML-DSA-65 (FIPS 204) or SLH-DSA-SHA2-128s (FIPS 205), chosen by the
+  key holder. One script can require both.
+* **Retiring elliptic-curve signatures.** The two enforcement phases proposed
+  in BIP 361, as heights in the chain parameters: from phase A new outputs must
+  be post-quantum, from phase B ECDSA and Schnorr signatures stop being
+  accepted. A commit-reveal rescue remains for outputs whose key or script was
+  never published.
+* **Proof of work.** Merged mining with Bitcoin (AuxPoW) and a per-block
+  difficulty adjustment (ASERT).
+* **Wallet.** Post-quantum keys derived from the wallet's BIP 32 master key
+  through BIP 85, so a seed phrase restores them. PSBT support for
+  post-quantum inputs.
 
-License
--------
+Documentation
+-------------
 
-Bitcoin Core is released under the terms of the MIT license. See [COPYING](COPYING) for more
-information or see https://opensource.org/license/MIT.
+* [doc/pq-whitepaper.pdf](doc/pq-whitepaper.pdf): design, threat model,
+  security considerations, limitations.
+* [doc/pqchain.md](doc/pqchain.md): the rules and the commands in detail.
+* [doc/bip-pq-witness-v3.mediawiki](doc/bip-pq-witness-v3.mediawiki): draft
+  specification of the post-quantum output types.
 
-Development Process
--------------------
+Building
+--------
 
-The `master` branch is regularly built (see `doc/build-*.md` for instructions) and tested, but it is not guaranteed to be
-completely stable. [Tags](https://github.com/bitcoin/bitcoin/tags) are created
-regularly from release branches to indicate new official, stable release versions of Bitcoin Core.
+Build as Bitcoin Core (see `doc/build-*.md`), with
+[liboqs](https://openquantumsafe.org) installed and visible to `pkg-config`.
+The code was developed against liboqs 0.15.0.
 
-The https://github.com/bitcoin-core/gui repository is used exclusively for the
-development of the GUI. Its master branch is identical in all monotree
-repositories. Release branches and tags do not exist, so please do not fork
-that repository unless it is for development reasons.
-
-The contribution workflow is described in [CONTRIBUTING.md](CONTRIBUTING.md)
-and useful hints for developers can be found in [doc/developer-notes.md](doc/developer-notes.md).
+    cmake -B build
+    cmake --build build -j
 
 Testing
 -------
 
-Testing and code review is the bottleneck for development; we get more pull
-requests than we can review and test on short notice. Please be patient and help out by testing
-other people's pull requests, and remember this is a security-critical project where any mistake might cost people
-lots of money.
+    ctest --test-dir build
+    build/test/functional/test_runner.py
 
-### Automated Testing
+The tests specific to this chain are `test/functional/feature_pq*.py` and
+`src/test/pqsig_tests.cpp`. The results reported in the whitepaper are the
+authors' own and have not been reproduced independently.
 
-Developers are strongly encouraged to write [unit tests](src/test/README.md) for new code, and to
-submit new unit tests for old code. Unit tests can be compiled and run
-(assuming they weren't disabled during the generation of the build system) with: `ctest`. Further details on running
-and extending unit tests can be found in [/src/test/README.md](/src/test/README.md).
+What a launch still needs
+-------------------------
 
-There are also [regression and integration tests](/test), written
-in Python.
-These tests can be run (if the [test dependencies](/test) are installed) with: `build/test/functional/test_runner.py`
-(assuming `build` is your build directory).
+Name, address prefix, message start, ports, seeds, the snapshot block, the fork
+identifier, the witness discount and all activation heights are unset. See
+"Limitations and Open Work" in the whitepaper.
 
-The CI (Continuous Integration) systems make sure that every pull request is tested on Windows, Linux, and macOS.
-The CI must pass on all commits before merge to avoid unrelated CI failures on new pull requests.
+Relation to Bitcoin Core
+------------------------
 
-### Manual Quality Assurance (QA) Testing
+This repository is Bitcoin Core with the changes above on top. It is not
+affiliated with or endorsed by the Bitcoin Core project. Everything not
+described here is Bitcoin Core's work; see https://bitcoincore.org.
 
-Changes should be tested by somebody other than the developer who wrote the
-code. This is especially important for large or high-risk changes. It is useful
-to add a test plan to the pull request description if testing the changes is
-not straightforward.
+License
+-------
 
-Translations
-------------
-
-Changes to translations as well as new translations can be submitted to
-[Bitcoin Core's Transifex page](https://explore.transifex.com/bitcoin/bitcoin/).
-
-Translations are periodically pulled from Transifex and merged into the git repository. See the
-[translation process](doc/translation_process.md) for details on how this works.
-
-**Important**: We do not accept translation changes as GitHub pull requests because the next
-pull from Transifex would automatically overwrite them again.
+Released under the terms of the MIT license, as Bitcoin Core is. See
+[COPYING](COPYING).

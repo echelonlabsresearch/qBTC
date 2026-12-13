@@ -8,6 +8,7 @@
 
 #include <addresstype.h>
 #include <consensus/amount.h>
+#include <crypto/pqsig.h>
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
 #include <kernel/cs_main.h>
@@ -69,6 +70,7 @@ namespace interfaces {
 class Wallet;
 }
 namespace wallet {
+class PQScriptPubKeyMan;
 class CWallet;
 class WalletBatch;
 enum class DBErrors : int;
@@ -421,7 +423,7 @@ private:
     void SetWalletFlagWithDB(WalletBatch& batch, uint64_t flags);
 
     //! Cache of descriptor ScriptPubKeys used for IsMine. Maps ScriptPubKey to set of spkms
-    std::unordered_map<CScript, std::vector<ScriptPubKeyMan*>, SaltedSipHasher> m_cached_spks;
+    mutable std::unordered_map<CScript, std::vector<ScriptPubKeyMan*>, SaltedSipHasher> m_cached_spks GUARDED_BY(cs_wallet);
 
     //! Set of both spent and unspent transaction outputs owned by this wallet
     std::unordered_map<COutPoint, WalletTXO, SaltedOutpointHasher> m_txos GUARDED_BY(cs_wallet);
@@ -772,6 +774,17 @@ public:
 
     util::Result<CTxDestination> GetNewDestination(OutputType type, const std::string& label);
     util::Result<CTxDestination> GetNewChangeDestination(OutputType type);
+    /** Generate a post-quantum key, store it in this wallet and return its
+     *  witness v3 destination. */
+    util::Result<CTxDestination> GetNewPQDestination(pqsig::Algo algo = pqsig::Algo::MLDSA65, bool internal = false) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! The BIP 32 key post-quantum keys are derived from: the one with the given id, or the
+    //! wallet's only active HD key. Nothing if there is none or the wallet is locked.
+    std::optional<CExtKey> GetPQHDMaster(const std::optional<CKeyID>& master_id) const;
+    /** Add the manager for post-quantum keys to this wallet if it has none yet. */
+    void EnsurePQScriptPubKeyMan() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    PQScriptPubKeyMan* GetPQScriptPubKeyMan() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Whether new outputs must be post-quantum outputs on this chain now. */
+    bool PQOutputsRequired() const { return HaveChain() && chain().pqOutputsRequired(); }
 
     bool IsMine(const CTxDestination& dest) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsMine(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

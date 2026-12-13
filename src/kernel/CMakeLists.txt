@@ -24,6 +24,7 @@ add_library(bitcoinkernel
   ../compressor.cpp
   ../consensus/merkle.cpp
   ../consensus/tx_check.cpp
+  ../consensus/pqchain.cpp
   ../consensus/tx_verify.cpp
   ../dbwrapper.cpp
   ../deploymentinfo.cpp

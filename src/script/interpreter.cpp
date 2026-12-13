@@ -5,6 +5,9 @@
 
 #include <script/interpreter.h>
 
+#include <atomic>
+
+#include <crypto/mldsa.h>
 #include <crypto/ripemd160.h>
 #include <crypto/sha1.h>
 #include <crypto/sha256.h>
@@ -202,6 +205,11 @@ bool static IsDefinedHashtypeSignature(const valtype &vchSig) {
         return false;
     }
     unsigned char nHashType = vchSig[vchSig.size() - 1] & (~(SIGHASH_ANYONECANPAY));
+    if (GetSighashForkId()) {
+        // On a replay-protected chain the fork id bit is mandatory.
+        if (!(nHashType & SIGHASH_FORKID)) return false;
+        nHashType &= ~SIGHASH_FORKID;
+    }
     if (nHashType < SIGHASH_ALL || nHashType > SIGHASH_SINGLE)
         return false;
 
@@ -394,6 +402,53 @@ static bool EvalChecksigTapscript(const valtype& sig, const valtype& pubkey, Scr
     return true;
 }
 
+/** Signature check in a post-quantum script (witness v4).
+ *
+ * The public key operand is the 32-byte SHA256 of a post-quantum public key.
+ * The signature operand is either empty (the check fails without aborting
+ * the script) or the public key itself followed by the signature. The size
+ * of that operand says which algorithm the key belongs to. Keeping
+ * only hashes in the script means unused keys of a k-of-n policy cost 33
+ * bytes instead of 1953.
+ */
+static bool EvalChecksigPQ(const valtype& sig, const valtype& pubkey_hash, ScriptExecutionData& execdata, script_verify_flags flags, const BaseSignatureChecker& checker, ScriptError* serror, bool& success)
+{
+    success = !sig.empty();
+    if (success) {
+        assert(execdata.m_validation_weight_left_init);
+        execdata.m_validation_weight_left -= VALIDATION_WEIGHT_PER_PQ_SIGOP_PASSED;
+        if (execdata.m_validation_weight_left < 0) {
+            return set_error(serror, SCRIPT_ERR_TAPSCRIPT_VALIDATION_WEIGHT);
+        }
+    }
+    if (pubkey_hash.size() == 0) {
+        return set_error(serror, SCRIPT_ERR_TAPSCRIPT_EMPTY_PUBKEY);
+    } else if (pubkey_hash.size() == 32) {
+        if (success) {
+            const auto algo{pqsig::AlgoFromPubKeyPlusSigSize(sig.size())};
+            if (!algo) {
+                return set_error(serror, SCRIPT_ERR_PQ_SIG_SIZE);
+            }
+            const size_t pubkey_size{pqsig::GetSizes(*algo).pubkey};
+            const std::span<const unsigned char> pubkey{std::span{sig}.first(pubkey_size)};
+            uint256 hash;
+            CSHA256().Write(pubkey.data(), pubkey.size()).Finalize(hash.begin());
+            if (memcmp(hash.begin(), pubkey_hash.data(), 32) != 0) {
+                return set_error(serror, SCRIPT_ERR_PQ_PUBKEY_MISMATCH);
+            }
+            if (!checker.CheckPQSignature(std::span{sig}.subspan(pubkey_size), pubkey, SigVersion::PQ_SCRIPT, execdata, serror)) {
+                return false; // serror is set
+            }
+        }
+    } else {
+        // Other operand sizes are reserved for future key types.
+        if ((flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PUBKEYTYPE) != 0) {
+            return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PUBKEYTYPE);
+        }
+    }
+    return true;
+}
+
 /** Helper for OP_CHECKSIG, OP_CHECKSIGVERIFY, and (in Tapscript) OP_CHECKSIGADD.
  *
  * A return value of false means the script fails entirely. When true is returned, the
@@ -404,11 +459,18 @@ static bool EvalChecksig(const valtype& sig, const valtype& pubkey, CScript::con
     switch (sigversion) {
     case SigVersion::BASE:
     case SigVersion::WITNESS_V0:
+        if (flags & SCRIPT_VERIFY_LEGACY_SIG_SUNSET) return set_error(serror, SCRIPT_ERR_LEGACY_SIG_SUNSET);
         return EvalChecksigPreTapscript(sig, pubkey, pbegincodehash, pend, flags, checker, sigversion, serror, success);
     case SigVersion::TAPSCRIPT:
+        if (flags & SCRIPT_VERIFY_LEGACY_SIG_SUNSET) return set_error(serror, SCRIPT_ERR_LEGACY_SIG_SUNSET);
         return EvalChecksigTapscript(sig, pubkey, execdata, flags, checker, sigversion, serror, success);
     case SigVersion::TAPROOT:
         // Key path spending in Taproot has no script, so this is unreachable.
+        break;
+    case SigVersion::PQ_SCRIPT:
+        return EvalChecksigPQ(sig, pubkey, execdata, flags, checker, serror, success);
+    case SigVersion::WITNESS_V3:
+        // Witness v3 is a key hash spend with no script, so this is unreachable.
         break;
     }
     assert(false);
@@ -425,7 +487,9 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
     static const valtype vchTrue(1, 1);
 
     // sigversion cannot be TAPROOT here, as it admits no script execution.
-    assert(sigversion == SigVersion::BASE || sigversion == SigVersion::WITNESS_V0 || sigversion == SigVersion::TAPSCRIPT);
+    assert(sigversion == SigVersion::BASE || sigversion == SigVersion::WITNESS_V0 || sigversion == SigVersion::TAPSCRIPT || sigversion == SigVersion::PQ_SCRIPT);
+    //! Tapscript and post-quantum script share their script rules; only the signature opcodes differ.
+    const bool tapscript_rules{sigversion == SigVersion::TAPSCRIPT || sigversion == SigVersion::PQ_SCRIPT};
 
     CScript::const_iterator pc = script.begin();
     CScript::const_iterator pend = script.end();
@@ -621,7 +685,7 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                             return set_error(serror, SCRIPT_ERR_INVALID_STACK_OPERATION);
                         valtype& vch = stacktop(-1);
                         // Tapscript requires minimal IF/NOTIF inputs as a consensus rule.
-                        if (sigversion == SigVersion::TAPSCRIPT) {
+                        if (tapscript_rules) {
                             // The input argument to the OP_IF and OP_NOTIF opcodes must be either
                             // exactly 0 (the empty vector) or exactly 1 (the one-byte vector with value 1).
                             if (vch.size() > 1 || (vch.size() == 1 && vch[0] != 1)) {
@@ -1111,7 +1175,8 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
                 case OP_CHECKMULTISIG:
                 case OP_CHECKMULTISIGVERIFY:
                 {
-                    if (sigversion == SigVersion::TAPSCRIPT) return set_error(serror, SCRIPT_ERR_TAPSCRIPT_CHECKMULTISIG);
+                    if (tapscript_rules) return set_error(serror, SCRIPT_ERR_TAPSCRIPT_CHECKMULTISIG);
+                    if (flags & SCRIPT_VERIFY_LEGACY_SIG_SUNSET) return set_error(serror, SCRIPT_ERR_LEGACY_SIG_SUNSET);
 
                     // ([sig ...] num_of_signatures [pubkey ...] num_of_pubkeys -- bool)
 
@@ -1417,16 +1482,16 @@ void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent
     }
 
     // Determine which precomputation-impacting features this transaction uses.
-    bool uses_bip143_segwit = force;
+    // On a replay-protected chain every ECDSA input uses the BIP143 digest.
+    bool uses_bip143_segwit = force || GetSighashForkId().has_value();
     bool uses_bip341_taproot = force;
     for (size_t inpos = 0; inpos < txTo.vin.size() && !(uses_bip143_segwit && uses_bip341_taproot); ++inpos) {
         if (!txTo.vin[inpos].scriptWitness.empty()) {
             if (m_spent_outputs_ready && m_spent_outputs[inpos].scriptPubKey.size() == 2 + WITNESS_V1_TAPROOT_SIZE &&
-                m_spent_outputs[inpos].scriptPubKey[0] == OP_1) {
-                // Treat every witness-bearing spend with 34-byte scriptPubKey that starts with OP_1 as a Taproot
-                // spend. This only works if spent_outputs was provided as well, but if it wasn't, actual validation
-                // will fail anyway. Note that this branch may trigger for scriptPubKeys that aren't actually segwit
-                // but in that case validation will fail as SCRIPT_ERR_WITNESS_UNEXPECTED anyway.
+                (m_spent_outputs[inpos].scriptPubKey[0] == OP_1 ||
+                 m_spent_outputs[inpos].scriptPubKey[0] == OP_3 ||
+                 m_spent_outputs[inpos].scriptPubKey[0] == OP_4)) {
+                // Taproot and both post-quantum witness versions share the single-SHA256 precomputed hashes.
                 uses_bip341_taproot = true;
             } else {
                 // Treat every spend that's not known to native witness v1 as a Witness v0 spend. This branch may
@@ -1472,6 +1537,32 @@ template PrecomputedTransactionData::PrecomputedTransactionData(const CMutableTr
 const HashWriter HASHER_TAPSIGHASH{TaggedHash("TapSighash")};
 const HashWriter HASHER_TAPLEAF{TaggedHash("TapLeaf")};
 const HashWriter HASHER_TAPBRANCH{TaggedHash("TapBranch")};
+const HashWriter HASHER_PQSIGHASH{TaggedHash("PQSighash")};
+const HashWriter HASHER_FORKSIGHASH{TaggedHash("ForkSighash")};
+
+//! Fork id of the selected chain, or -1 when signature hashing is Bitcoin's.
+static std::atomic<int64_t> g_sighash_fork_id{-1};
+
+void SetSighashForkId(std::optional<uint32_t> fork_id)
+{
+    assert(!fork_id || *fork_id <= MAX_SIGHASH_FORK_ID);
+    g_sighash_fork_id.store(fork_id ? int64_t{*fork_id} : -1);
+}
+
+std::optional<uint32_t> GetSighashForkId()
+{
+    const int64_t id{g_sighash_fork_id.load(std::memory_order_relaxed)};
+    if (id < 0) return std::nullopt;
+    return static_cast<uint32_t>(id);
+}
+
+/** Bind a Schnorr or post-quantum signature hash to the selected chain. */
+static void ApplyForkId(uint256& hash)
+{
+    if (const auto fork_id{GetSighashForkId()}) {
+        hash = (HashWriter{HASHER_FORKSIGHASH} << *fork_id << hash).GetSHA256();
+    }
+}
 
 static bool HandleMissingData(MissingDataBehavior mdb)
 {
@@ -1502,6 +1593,9 @@ bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, cons
         // request a different key_version with a new sigversion.
         key_version = 0;
         break;
+    case SigVersion::WITNESS_V3:
+    case SigVersion::PQ_SCRIPT:
+        assert(false);
     default:
         assert(false);
     }
@@ -1572,6 +1666,7 @@ bool SignatureHashSchnorr(uint256& hash_out, ScriptExecutionData& execdata, cons
     }
 
     hash_out = ss.GetSHA256();
+    ApplyForkId(hash_out);
     return true;
 }
 
@@ -1611,7 +1706,15 @@ uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn
 {
     assert(nIn < txTo.vin.size());
 
-    if (sigversion != SigVersion::WITNESS_V0) {
+    // On a replay-protected chain, signatures carrying the fork id bit use the
+    // BIP143 digest for every input type and commit to the fork id.
+    const auto fork_id{GetSighashForkId()};
+    const bool use_fork_id{fork_id && (nHashType & SIGHASH_FORKID)};
+    const bool bip143_digest{sigversion == SigVersion::WITNESS_V0 || use_fork_id};
+    //! The hash type as it is serialized into the digest.
+    const int32_t hash_type_ser{use_fork_id ? static_cast<int32_t>(static_cast<uint32_t>(nHashType) | (*fork_id << 8)) : nHashType};
+
+    if (!bip143_digest) {
         // Check for invalid use of SIGHASH_SINGLE
         if ((nHashType & 0x1f) == SIGHASH_SINGLE) {
             if (nIn >= txTo.vout.size()) {
@@ -1626,11 +1729,11 @@ uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn
     // Try to compute using cached SHA256 midstate.
     if (sighash_cache && sighash_cache->Load(nHashType, scriptCode, ss)) {
         // Add sighash type and hash.
-        ss << nHashType;
+        ss << hash_type_ser;
         return ss.GetHash();
     }
 
-    if (sigversion == SigVersion::WITNESS_V0) {
+    if (bip143_digest) {
         uint256 hashPrevouts;
         uint256 hashSequence;
         uint256 hashOutputs;
@@ -1682,7 +1785,7 @@ uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn
     }
 
     // Add sighash type and hash.
-    ss << nHashType;
+    ss << hash_type_ser;
     return ss.GetHash();
 }
 
@@ -1716,8 +1819,12 @@ bool GenericTransactionSignatureChecker<T>::CheckECDSASignature(const std::vecto
     int nHashType = vchSig.back();
     vchSig.pop_back();
 
-    // Witness sighashes need the amount.
-    if (sigversion == SigVersion::WITNESS_V0 && amount < 0) return HandleMissingData(m_mdb);
+    const bool fork_id_chain{GetSighashForkId().has_value()};
+    // Replay protection: signatures without the fork id bit are never valid here.
+    if (fork_id_chain && !(nHashType & SIGHASH_FORKID)) return false;
+
+    // Witness sighashes need the amount, and so does every fork id sighash.
+    if ((sigversion == SigVersion::WITNESS_V0 || fork_id_chain) && amount < 0) return HandleMissingData(m_mdb);
 
     uint256 sighash = SignatureHash(scriptCode, *txTo, nIn, nHashType, amount, sigversion, this->txdata, &m_sighash_cache);
 
@@ -1752,6 +1859,114 @@ bool GenericTransactionSignatureChecker<T>::CheckSchnorrSignature(std::span<cons
         return set_error(serror, SCRIPT_ERR_SCHNORR_SIG_HASHTYPE);
     }
     if (!VerifySchnorrSignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_SCHNORR_SIG);
+    return true;
+}
+
+template<typename T>
+bool SignatureHashPQ(uint256& hash_out, ScriptExecutionData& execdata, const T& tx_to, uint32_t in_pos, uint8_t hash_type, SigVersion sigversion, const PrecomputedTransactionData& cache, MissingDataBehavior mdb)
+{
+    assert(sigversion == SigVersion::WITNESS_V3 || sigversion == SigVersion::PQ_SCRIPT);
+    //! The witness version the signature is for, so that a key hash spend
+    //! signature can never be reused in a script spend or the other way round.
+    const uint8_t witness_version{sigversion == SigVersion::WITNESS_V3 ? uint8_t{3} : uint8_t{4}};
+    assert(in_pos < tx_to.vin.size());
+    if (!(cache.m_bip341_taproot_ready && cache.m_spent_outputs_ready)) {
+        return HandleMissingData(mdb);
+    }
+
+    HashWriter ss{HASHER_PQSIGHASH};
+
+    static constexpr uint8_t EPOCH = 1;
+    ss << EPOCH;
+
+    const uint8_t output_type = (hash_type == SIGHASH_DEFAULT) ? SIGHASH_ALL : (hash_type & SIGHASH_OUTPUT_MASK);
+    const uint8_t input_type = hash_type & SIGHASH_INPUT_MASK;
+    if (!(hash_type <= 0x03 || (hash_type >= 0x81 && hash_type <= 0x83))) return false;
+    ss << hash_type;
+
+    ss << tx_to.version;
+    ss << tx_to.nLockTime;
+    if (input_type != SIGHASH_ANYONECANPAY) {
+        ss << cache.m_prevouts_single_hash;
+        ss << cache.m_spent_amounts_single_hash;
+        ss << cache.m_spent_scripts_single_hash;
+        ss << cache.m_sequences_single_hash;
+    }
+    if (output_type == SIGHASH_ALL) {
+        ss << cache.m_outputs_single_hash;
+    }
+
+    assert(execdata.m_annex_init);
+    const bool have_annex = execdata.m_annex_present;
+    const uint8_t spend_type = (witness_version << 1) + (have_annex ? 1 : 0);
+    ss << spend_type;
+    if (input_type == SIGHASH_ANYONECANPAY) {
+        ss << tx_to.vin[in_pos].prevout;
+        ss << cache.m_spent_outputs[in_pos];
+        ss << tx_to.vin[in_pos].nSequence;
+    } else {
+        ss << in_pos;
+    }
+    if (have_annex) {
+        ss << execdata.m_annex_hash;
+    }
+
+    if (output_type == SIGHASH_SINGLE) {
+        if (in_pos >= tx_to.vout.size()) return false;
+        if (!execdata.m_output_hash) {
+            HashWriter sha_single_output{};
+            sha_single_output << tx_to.vout[in_pos];
+            execdata.m_output_hash = sha_single_output.GetSHA256();
+        }
+        ss << execdata.m_output_hash.value();
+    }
+
+    if (sigversion == SigVersion::PQ_SCRIPT) {
+        // The script being executed and the position of the last executed
+        // OP_CODESEPARATOR, as in BIP 342.
+        assert(execdata.m_tapleaf_hash_init);
+        ss << execdata.m_tapleaf_hash;
+        assert(execdata.m_codeseparator_pos_init);
+        ss << execdata.m_codeseparator_pos;
+    }
+
+    hash_out = ss.GetSHA256();
+    ApplyForkId(hash_out);
+    return true;
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::VerifyPQSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, const uint256& sighash) const
+{
+    return pqsig::Verify(pubkey, sighash, sig);
+}
+
+template <class T>
+bool GenericTransactionSignatureChecker<T>::CheckPQSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror) const
+{
+    assert(sigversion == SigVersion::WITNESS_V3 || sigversion == SigVersion::PQ_SCRIPT);
+
+    // The public key's size decides the algorithm, and with it the signature's size.
+    const auto algo{pqsig::AlgoFromPubKeySize(pubkey.size())};
+    if (!algo) return set_error(serror, SCRIPT_ERR_PQ_PUBKEY_SIZE);
+    const size_t sig_size{pqsig::GetSizes(*algo).sig};
+    if (sig.size() != sig_size && sig.size() != sig_size + 1) {
+        return set_error(serror, SCRIPT_ERR_PQ_SIG_SIZE);
+    }
+
+    uint8_t hashtype = SIGHASH_DEFAULT;
+    if (sig.size() == sig_size + 1) {
+        hashtype = sig.back();
+        sig = sig.first(sig.size() - 1);
+        if (hashtype == SIGHASH_DEFAULT) return set_error(serror, SCRIPT_ERR_PQ_SIG_HASHTYPE);
+    }
+
+    uint256 sighash;
+    if (!this->txdata) return HandleMissingData(m_mdb);
+    if (!SignatureHashPQ(sighash, execdata, *txTo, nIn, hashtype, sigversion, *this->txdata, m_mdb)) {
+        return set_error(serror, SCRIPT_ERR_PQ_SIG_HASHTYPE);
+    }
+    if (!VerifyPQSignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_PQ_SIG);
     return true;
 }
 
@@ -1847,7 +2062,7 @@ template class GenericTransactionSignatureChecker<CMutableTransaction>;
  *  (stack) as its initial stack. */
 static bool ExecuteWitnessScript(std::vector<valtype> stack, const CScript& exec_script, script_verify_flags flags, SigVersion sigversion, const BaseSignatureChecker& checker, ScriptExecutionData& execdata, ScriptError* serror)
 {
-    if (sigversion == SigVersion::TAPSCRIPT) {
+    if (sigversion == SigVersion::TAPSCRIPT || sigversion == SigVersion::PQ_SCRIPT) {
         // OP_SUCCESSx processing overrides everything, including stack element size limits
         CScript::const_iterator pc = exec_script.begin();
         while (pc < exec_script.end()) {
@@ -1869,9 +2084,12 @@ static bool ExecuteWitnessScript(std::vector<valtype> stack, const CScript& exec
         if (stack.size() > MAX_STACK_SIZE) return set_error(serror, SCRIPT_ERR_STACK_SIZE);
     }
 
-    // Disallow stack item size > MAX_SCRIPT_ELEMENT_SIZE in witness stack
+    // Disallow stack item size > MAX_SCRIPT_ELEMENT_SIZE in witness stack.
+    // A post-quantum script takes post-quantum keys and signatures from the witness,
+    // which are far larger; pushes inside the script keep the usual limit.
+    const size_t max_element_size{sigversion == SigVersion::PQ_SCRIPT ? MAX_PQ_SCRIPT_ELEMENT_SIZE : MAX_SCRIPT_ELEMENT_SIZE};
     for (const valtype& elem : stack) {
-        if (elem.size() > MAX_SCRIPT_ELEMENT_SIZE) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
+        if (elem.size() > max_element_size) return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
     }
 
     // Run the script interpreter.
@@ -1982,6 +2200,7 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
         execdata.m_annex_init = true;
         if (stack.size() == 1) {
             // Key path spending (stack size is 1 after removing optional annex)
+            if (flags & SCRIPT_VERIFY_LEGACY_SIG_SUNSET) return set_error(serror, SCRIPT_ERR_LEGACY_SIG_SUNSET);
             if (!checker.CheckSchnorrSignature(stack.front(), program, SigVersion::TAPROOT, execdata, serror)) {
                 return false; // serror is set
             }
@@ -2010,6 +2229,59 @@ static bool VerifyWitnessProgram(const CScriptWitness& witness, int witversion, 
             }
             return set_success(serror);
         }
+    } else if (witversion == 3 && program.size() == WITNESS_V3_PROGRAM_SIZE && !is_p2sh) {
+        if (!(flags & SCRIPT_VERIFY_WITNESS_V3)) return set_success(serror);
+        if (stack.size() == 0) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY);
+
+        // An annex is recognised only as a third item. With two items the last
+        // one is the public key, whose first byte is arbitrary and may be 0x50.
+        if (stack.size() == 3 && !stack.back().empty() && stack.back()[0] == ANNEX_TAG) {
+            const valtype annex = pop();
+            execdata.m_annex_hash = (HashWriter{} << annex).GetSHA256();
+            execdata.m_annex_present = true;
+        } else {
+            execdata.m_annex_present = false;
+        }
+        execdata.m_annex_init = true;
+
+        if (stack.size() != 2) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+
+        const auto& sig = stack[0];
+        const auto& pubkey = stack[1];
+
+        if (!pqsig::AlgoFromPubKeySize(pubkey.size())) {
+            return set_error(serror, SCRIPT_ERR_PQ_PUBKEY_SIZE);
+        }
+
+        uint256 pubkey_hash;
+        CSHA256().Write(pubkey.data(), pubkey.size()).Finalize(pubkey_hash.begin());
+        if (memcmp(pubkey_hash.begin(), program.data(), 32) != 0) {
+            return set_error(serror, SCRIPT_ERR_PQ_PUBKEY_MISMATCH);
+        }
+
+        if (!checker.CheckPQSignature(sig, pubkey, SigVersion::WITNESS_V3, execdata, serror)) {
+            return false;
+        }
+        return set_success(serror);
+    } else if (witversion == 4 && program.size() == WITNESS_V4_PROGRAM_SIZE && !is_p2sh) {
+        // Pay to post-quantum script hash: the program is SHA256(script), the
+        // last witness item is the script, the items before it are its inputs.
+        if (!(flags & SCRIPT_VERIFY_WITNESS_V3)) return set_success(serror);
+        if (stack.size() == 0) return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_WITNESS_EMPTY);
+        const valtype script_bytes = pop();
+        exec_script = CScript(script_bytes.begin(), script_bytes.end());
+        uint256 hash_exec_script;
+        CSHA256().Write(exec_script.data(), exec_script.size()).Finalize(hash_exec_script.begin());
+        if (memcmp(hash_exec_script.begin(), program.data(), 32) != 0) {
+            return set_error(serror, SCRIPT_ERR_WITNESS_PROGRAM_MISMATCH);
+        }
+        execdata.m_annex_present = false;
+        execdata.m_annex_init = true;
+        execdata.m_tapleaf_hash = hash_exec_script;
+        execdata.m_tapleaf_hash_init = true;
+        execdata.m_validation_weight_left = ::GetSerializeSize(witness) + VALIDATION_WEIGHT_OFFSET;
+        execdata.m_validation_weight_left_init = true;
+        return ExecuteWitnessScript(std::move(stack), exec_script, flags, SigVersion::PQ_SCRIPT, checker, execdata, serror);
     } else if (!is_p2sh && CScript::IsPayToAnchor(witversion, program)) {
         return true;
     } else {
@@ -2214,6 +2486,8 @@ const std::map<std::string, script_verify_flag_name>& ScriptFlagNamesToEnum()
         FLAG_NAME(DISCOURAGE_UPGRADABLE_PUBKEYTYPE),
         FLAG_NAME(DISCOURAGE_OP_SUCCESS),
         FLAG_NAME(DISCOURAGE_UPGRADABLE_TAPROOT_VERSION),
+        FLAG_NAME(WITNESS_V3),
+        FLAG_NAME(LEGACY_SIG_SUNSET),
     };
 #undef FLAG_NAME
     return g_names_to_enum;

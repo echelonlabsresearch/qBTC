@@ -11,10 +11,28 @@
 #include <uint256.h>
 #include <util/check.h>
 
+#include <algorithm>
+#include <string>
+
 unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHeader *pblock, const Consensus::Params& params)
 {
     assert(pindexLast != nullptr);
     unsigned int nProofOfWorkLimit = UintToArith256(params.powLimit).GetCompact();
+
+    // Blocks above the anchor use the per-block ASERT adjustment.
+    if (params.AsertAnchorHeight >= 0 && pindexLast->nHeight >= params.AsertAnchorHeight) {
+        const CBlockIndex* anchor{pindexLast->GetAncestor(params.AsertAnchorHeight)};
+        assert(anchor);
+        arith_uint256 anchor_target;
+        anchor_target.SetCompact(anchor->nBits);
+        // The schedule starts at the anchor's parent. A genesis anchor has
+        // none, so it is taken to have been found exactly on schedule.
+        const int64_t anchor_parent_time{anchor->pprev ? anchor->pprev->GetBlockTime() : anchor->GetBlockTime() - params.nPowTargetSpacing};
+        return CalculateASERT(anchor_target, params.nPowTargetSpacing,
+                              pindexLast->GetBlockTime() - anchor_parent_time,
+                              pindexLast->nHeight - anchor->nHeight,
+                              UintToArith256(params.powLimit), params.nAsertHalfLife).GetCompact();
+    }
 
     // Only change once per difficulty adjustment interval
     if ((pindexLast->nHeight+1) % params.DifficultyAdjustmentInterval() != 0)
@@ -84,11 +102,57 @@ unsigned int CalculateNextWorkRequired(const CBlockIndex* pindexLast, int64_t nF
     return bnNew.GetCompact();
 }
 
+arith_uint256 CalculateASERT(const arith_uint256& ref_target, int64_t spacing, int64_t time_diff, int64_t height_diff, const arith_uint256& pow_limit, int64_t half_life)
+{
+    assert(ref_target > 0 && ref_target <= pow_limit);
+    assert(height_diff >= 0);
+    assert(half_life > 0);
+
+    // How far the latest block is behind (positive) or ahead of (negative) schedule.
+    const int64_t drift{std::clamp<int64_t>(time_diff - spacing * (height_diff + 1), -(int64_t{1} << 46), int64_t{1} << 46)};
+    // The exponent of two, in 16.16 fixed point.
+    const int64_t exponent{(drift * 65536) / half_life};
+    int64_t shifts{exponent >> 16};
+    const uint64_t frac{static_cast<uint16_t>(exponent)};
+    assert(exponent == shifts * 65536 + static_cast<int64_t>(frac));
+
+    // 65536 * 2^(frac/65536), by a cubic approximation that is exact in integers.
+    const uint32_t factor{static_cast<uint32_t>(65536 + ((195766423245049ULL * frac +
+                                                          971821376ULL * frac * frac +
+                                                          5127ULL * frac * frac * frac +
+                                                          (uint64_t{1} << 47)) >> 48))};
+
+    // next = ref_target * factor * 2^(shifts - 16). The factor needs 17 bits
+    // of headroom; a target too large for that gives up its low bits first.
+    arith_uint256 next;
+    shifts -= 16;
+    if (ref_target.bits() > 256 - 17) {
+        next = (ref_target >> 17) * factor;
+        shifts += 17;
+    } else {
+        next = ref_target * factor;
+    }
+
+    if (shifts <= 0) {
+        next = shifts <= -256 ? arith_uint256{0} : next >> static_cast<unsigned int>(-shifts);
+    } else if (shifts >= 256 || next.bits() + shifts > 256) {
+        next = pow_limit;
+    } else {
+        next <<= static_cast<unsigned int>(shifts);
+    }
+
+    if (next == 0) return arith_uint256{1};
+    if (next > pow_limit) return pow_limit;
+    return next;
+}
+
 // Check that on difficulty adjustments, the new difficulty does not increase
 // or decrease beyond the permitted limits.
 bool PermittedDifficultyTransition(const Consensus::Params& params, int64_t height, uint32_t old_nbits, uint32_t new_nbits)
 {
     if (params.fPowAllowMinDifficultyBlocks) return true;
+    // ASERT changes the target with every block, by an amount that depends on timestamps.
+    if (params.AsertAnchorHeight >= 0 && height > params.AsertAnchorHeight) return true;
 
     if (height % params.DifficultyAdjustmentInterval() == 0) {
         int64_t smallest_timespan = params.nPowTargetTimespan/4;
@@ -141,6 +205,21 @@ bool CheckProofOfWork(uint256 hash, unsigned int nBits, const Consensus::Params&
 {
     if (EnableFuzzDeterminism()) return (hash.data()[31] & 0x80) == 0;
     return CheckProofOfWorkImpl(hash, nBits, params);
+}
+
+bool CheckHeaderProofOfWork(const CBlockHeader& header, const Consensus::Params& params)
+{
+    if (!AuxpowHeadersEnabled() || !header.IsAuxpow()) {
+        // A proof that the version does not announce would be neither hashed nor serialized.
+        if (header.auxpow) return false;
+        return CheckProofOfWork(header.GetHash(), header.nBits, params);
+    }
+    if (!header.auxpow) return false;
+    if (header.GetChainId() != params.nAuxpowChainId) return false;
+    std::string reason;
+    if (!header.auxpow->Check(header.GetHash(), params.nAuxpowChainId, reason)) return false;
+    // The work was done on the parent block.
+    return CheckProofOfWork(header.auxpow->parent_block.GetHash(), header.nBits, params);
 }
 
 std::optional<arith_uint256> DeriveTarget(unsigned int nBits, const uint256 pow_limit)

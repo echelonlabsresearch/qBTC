@@ -8,6 +8,8 @@
 #include <wallet/wallet.h>
 
 #include <addresstype.h>
+#include <wallet/pq_scriptpubkeyman.h>
+#include <pqkeystore.h>
 #include <blockfilter.h>
 #include <chain.h>
 #include <coins.h>
@@ -472,6 +474,7 @@ void CWallet::UpgradeDescriptorCache()
 
     for (ScriptPubKeyMan* spkm : GetAllScriptPubKeyMans()) {
         DescriptorScriptPubKeyMan* desc_spkm = dynamic_cast<DescriptorScriptPubKeyMan*>(spkm);
+        if (!desc_spkm) continue; // the manager of post-quantum keys has no descriptor cache
         desc_spkm->UpgradeDescriptorCache();
     }
     SetWalletFlag(WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
@@ -1630,6 +1633,13 @@ bool CWallet::IsMine(const CScript& script) const
         return res;
     }
 
+    for (const auto& [id, spkm] : m_spk_managers) {
+        if (spkm->IsMine(script)) {
+            m_cached_spks[script].push_back(spkm.get());
+            return true;
+        }
+    }
+
     return false;
 }
 
@@ -2417,12 +2427,65 @@ bool CWallet::TopUpKeyPool(unsigned int kpSize)
     for (auto spk_man : GetActiveScriptPubKeyMans()) {
         res &= spk_man->TopUp(kpSize);
     }
+    // The manager of post-quantum keys is not one of the active managers.
+    if (IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS)) GetPQScriptPubKeyMan()->TopUp();
     return res;
+}
+
+PQScriptPubKeyMan* CWallet::GetPQScriptPubKeyMan()
+{
+    AssertLockHeld(cs_wallet);
+    EnsurePQScriptPubKeyMan();
+    return Assert(dynamic_cast<PQScriptPubKeyMan*>(GetScriptPubKeyMan(PQScriptPubKeyMan(*this).GetID())));
+}
+
+void CWallet::EnsurePQScriptPubKeyMan()
+{
+    AssertLockHeld(cs_wallet);
+    auto pq_spkm{std::make_unique<PQScriptPubKeyMan>(*this)};
+    const uint256 pq_id{pq_spkm->GetID()};
+    if (!GetScriptPubKeyMan(pq_id)) {
+        pq_spkm->SetMasterKeyGetter([this](const std::optional<CKeyID>& master_id) { return GetPQHDMaster(master_id); });
+        AddScriptPubKeyMan(pq_id, std::move(pq_spkm));
+    }
+}
+
+std::optional<CExtKey> CWallet::GetPQHDMaster(const std::optional<CKeyID>& master_id) const
+{
+    LOCK(cs_wallet);
+    if (!IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS) || IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) return std::nullopt;
+    if (master_id) {
+        for (const auto& [xpub, _] : GetHDPubKeys(HDKeyFilter::All)) {
+            if (xpub.pubkey.GetID() == *master_id) return GetExtKey(xpub);
+        }
+        return std::nullopt;
+    }
+    // Not yet decided: only an unambiguous choice is made.
+    const HDPubKeyMap active{GetHDPubKeys(HDKeyFilter::Active)};
+    if (active.size() != 1) return std::nullopt;
+    return GetExtKey(active.begin()->first);
+}
+
+util::Result<CTxDestination> CWallet::GetNewPQDestination(pqsig::Algo algo, bool internal)
+{
+    AssertLockHeld(cs_wallet);
+    if (IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
+        return util::Error{_("Error: Private keys are disabled for this wallet")};
+    }
+    const auto pubkey_hash{GetPQScriptPubKeyMan()->GenerateKey(algo, internal)};
+    if (!pubkey_hash) return util::Error{util::ErrorString(pubkey_hash)};
+    return CTxDestination{WitnessV3PQKeyHash{*pubkey_hash}};
 }
 
 util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, const std::string& label)
 {
     LOCK(cs_wallet);
+    if (PQOutputsRequired()) {
+        // Only post-quantum outputs can be created on this chain now, whatever type was asked for.
+        auto pq_dest{GetNewPQDestination()};
+        if (pq_dest) SetAddressBook(*pq_dest, label, AddressPurpose::RECEIVE);
+        return pq_dest;
+    }
     auto spk_man = GetScriptPubKeyMan(type, /*internal=*/false);
     if (!spk_man) {
         return util::Error{strprintf(_("Error: No %s addresses available."), FormatOutputType(type))};
@@ -2439,6 +2502,7 @@ util::Result<CTxDestination> CWallet::GetNewDestination(const OutputType type, c
 util::Result<CTxDestination> CWallet::GetNewChangeDestination(const OutputType type)
 {
     LOCK(cs_wallet);
+    if (PQOutputsRequired()) return GetNewPQDestination(pqsig::Algo::MLDSA65, /*internal=*/true);
 
     ReserveDestination reservedest(this, type);
     auto op_dest = reservedest.GetReservedDestination(true);
@@ -2977,6 +3041,8 @@ std::shared_ptr<CWallet> CWallet::LoadExisting(WalletContext& context, const std
         return nullptr;
     }
 
+    WITH_LOCK(walletInstance->cs_wallet, walletInstance->EnsurePQScriptPubKeyMan());
+
     if (walletInstance->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
         for (auto spk_man : walletInstance->GetActiveScriptPubKeyMans()) {
             if (spk_man->HavePrivateKeys()) {
@@ -3202,6 +3268,9 @@ bool CWallet::Lock()
             memory_cleanse(vMasterKey.data(), vMasterKey.size() * sizeof(decltype(vMasterKey)::value_type));
             vMasterKey.clear();
         }
+        // Unlike the wallet's other keys, post-quantum keys are decrypted when the
+        // wallet is unlocked, not when they are used.
+        GetPQScriptPubKeyMan()->Lock();
     }
 
     NotifyStatusChanged(this);
@@ -3422,6 +3491,10 @@ void CWallet::SetupDescriptorScriptPubKeyMans()
             SetupOwnDescriptorScriptPubKeyMans(batch);
             return true;
         })) throw std::runtime_error("Error: cannot process db transaction for descriptors setup");
+
+        // Never replace an existing manager: it knows the wallet's post-quantum
+        // keys, and cached script lookups point at it.
+        EnsurePQScriptPubKeyMan();
     } else {
         auto signer = ExternalSignerScriptPubKeyMan::GetExternalSigner();
         if (!signer) throw std::runtime_error(util::ErrorString(signer).original);
@@ -3710,7 +3783,8 @@ CWallet::HDPubKeyMap CWallet::GetHDPubKeys(HDKeyFilter filter) const
 
     HDPubKeyMap xpubs;
     for (const auto& spkm : filter == HDKeyFilter::Active ? GetActiveScriptPubKeyMans() : GetAllScriptPubKeyMans()) {
-        auto* desc_spkm = Assert(dynamic_cast<DescriptorScriptPubKeyMan*>(spkm));
+        auto* desc_spkm = dynamic_cast<DescriptorScriptPubKeyMan*>(spkm);
+        if (!desc_spkm) continue; // the manager of post-quantum keys has no HD keys
         LOCK(desc_spkm->cs_desc_man);
         WalletDescriptor w_desc = desc_spkm->GetWalletDescriptor();
         if (filter == HDKeyFilter::UnusedKey && w_desc.descriptor->HasScripts()) continue;
@@ -3731,7 +3805,7 @@ std::optional<CKey> CWallet::GetKey(const CKeyID& keyid) const
 
     for (const auto& spkm : GetAllScriptPubKeyMans()) {
         const DescriptorScriptPubKeyMan* desc_spkm = dynamic_cast<DescriptorScriptPubKeyMan*>(spkm);
-        assert(desc_spkm);
+        if (!desc_spkm) continue; // the manager of post-quantum keys holds no ECDSA keys
         LOCK(desc_spkm->cs_desc_man);
         if (std::optional<CKey> key = desc_spkm->GetKey(keyid)) {
             return key;

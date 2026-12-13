@@ -28,6 +28,7 @@
 static constexpr uint8_t DB_COIN{'C'};
 static constexpr uint8_t DB_BEST_BLOCK{'B'};
 static constexpr uint8_t DB_HEAD_BLOCKS{'H'};
+static constexpr uint8_t DB_GENESIS_SNAPSHOT{'G'};
 // Keys used in previous version that might still be found in the DB:
 static constexpr uint8_t DB_COINS{'c'};
 
@@ -122,6 +123,27 @@ uint256 CCoinsViewDB::GetBestBlock() const {
     if (!m_db->Read(DB_BEST_BLOCK, hashBestChain))
         return uint256();
     return hashBestChain;
+}
+
+std::optional<uint256> CCoinsViewDB::GetGenesisSnapshot() const
+{
+    uint256 hash;
+    if (!m_db->Read(DB_GENESIS_SNAPSHOT, hash)) return std::nullopt;
+    return hash;
+}
+
+void CCoinsViewDB::SetGenesisSnapshot(const uint256& hash_serialized)
+{
+    m_db->Write(DB_GENESIS_SNAPSHOT, hash_serialized, /*fSync=*/true);
+}
+
+void CCoinsViewDB::WriteGenesisCoins(const std::vector<std::pair<COutPoint, Coin>>& coins)
+{
+    CDBBatch batch(*m_db);
+    for (const auto& [outpoint, coin] : coins) {
+        batch.Write(CoinEntry(&outpoint), coin);
+    }
+    m_db->WriteBatch(batch);
 }
 
 std::vector<uint256> CCoinsViewDB::GetHeadBlocks() const {

@@ -124,6 +124,10 @@ static void ValidateCheckInputsForAllFlags(const CTransaction &tx, script_verify
         // Randomly selects flag combinations
         script_verify_flags test_flags = script_verify_flags::from_int(insecure_rand.randrange(MAX_SCRIPT_VERIFY_FLAGS));
 
+        // The legacy signature sunset rejects every signature these
+        // transactions carry, whatever the other flags are.
+        test_flags &= ~SCRIPT_VERIFY_LEGACY_SIG_SUNSET;
+
         // Filter out incompatible flag choices
         if ((test_flags & SCRIPT_VERIFY_CLEANSTACK)) {
             // CLEANSTACK requires P2SH and WITNESS, see VerifyScript() in
