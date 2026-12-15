@@ -10,7 +10,8 @@
 % Layout: do not stretch columns to equal height, keep a heading with the
 % text that follows it, and avoid single lines stranded at a column break.
 \raggedbottom
-\pretocmd{\section}{\needspace{12\baselineskip}}{}{}
+\newif\ifkeepwithprevious
+\pretocmd{\section}{\ifkeepwithprevious\else\needspace{12\baselineskip}\fi}{}{}
 \pretocmd{\subsection}{\needspace{5\baselineskip}}{}{}
 \widowpenalty=10000
 \clubpenalty=10000
@@ -63,27 +64,60 @@
 \maketitle
 
 \begin{abstract}
-We describe an implemented fork of Bitcoin Core that defines a separate chain that inherits Bitcoin's unspent outputs at a chosen block. They can be claimed with their existing keys, subject to the chain's spending and migration rules, and moved to post-quantum signatures. The chain starts from a commitment to Bitcoin's unspent output set, makes signatures mutually invalid between the two chains, and adds two output types: a key-hash output and a script-hash output with multisignature and timelock support. Both are secured by a signature algorithm the key holder chooses per key, FIPS~204 ML-DSA-65 or FIPS~205 SLH-DSA-SHA2-128s. It implements the two enforcement phases of BIP~361, together with a commit-reveal rescue for outputs whose keys were never exposed, and is secured by merged mining with Bitcoin under a per-block difficulty algorithm. The wallet derives post-quantum keys from its BIP~32 master key, so that a seed phrase restores them, and signs through PSBTs. All rules are chain parameters; none is enabled on Bitcoin's networks. The implementation has been exercised on regtest only. This paper describes the threat model, the consensus rules, the wallet, the tests, and what a launch still requires.
+Large quantum computers would break the signatures that protect bitcoin today. BIP~361 proposes how Bitcoin could migrate away from them. To our knowledge it has not been implemented before. This paper describes an experiment that tests how the BIP~361 migration would operate in practice: working software that moves Bitcoin balances to signatures a quantum computer is not known to break. It is offered as a sandbox for testing and as a basis for discussion. It is not the launch of a network. The software is a fork of Bitcoin Core. It defines a separate chain that starts from a copy of Bitcoin's unspent outputs at a chosen block. Bitcoin itself is not changed, and no bitcoin is moved, locked or destroyed. Holders can claim the copied outputs with the keys they already have, subject to the chain's spending and migration rules, and move them to post-quantum signatures. A signature made on one chain is never valid on the other. The chain adds two output types: one locked to a single key, and one locked to a script, with multisignature and timelock support. Each key uses one of two NIST standards, chosen by its holder: FIPS~204 ML-DSA-65 or FIPS~205 SLH-DSA-SHA2-128s. The chain follows the two enforcement phases of BIP~361, and adds a rescue for coins whose keys were never exposed. Bitcoin miners can secure it through merged mining, with difficulty adjusted every block. The wallet derives post-quantum keys from the usual seed phrase and signs through PSBTs. Every rule is a chain parameter, and none is enabled on Bitcoin's networks. The software has been run on regtest, a private test mode, only. We describe the threat, the rules, the wallet, the tests, and what a launch would still need.
 \end{abstract}
 
+\keepwithprevioustrue
 \section{Introduction}
+\keepwithpreviousfalse
 
-Bitcoin's security rests primarily on two cryptographic primitives: the SHA-256 hash function and the secp256k1 elliptic curve. (Its older address types also use RIPEMD-160.) Shor's algorithm~\cite{shor}, executable on a sufficiently large quantum computer, solves the elliptic curve discrete logarithm problem in polynomial time, breaking ECDSA and Schnorr signatures. Grover's algorithm~\cite{grover} gives only a quadratic speedup against hash functions; SHA-256 remains secure.
+Bitcoin's security rests primarily on two building blocks. The first is the SHA-256 hash function. The second is the secp256k1 elliptic curve, which is used for signatures. (Older address types also use the RIPEMD-160 hash function.)
+
+A large enough quantum computer threatens the second one. Shor's algorithm~\cite{shor} lets such a machine compute a private key from a public key. That breaks both of Bitcoin's signature schemes, ECDSA and Schnorr. Hash functions are in a much better position. Grover's algorithm~\cite{grover} only speeds up a search for a hash input quadratically, and SHA-256 remains secure.
+
+The signatures therefore have to be replaced, and the hashes can stay. This paper describes software that does this on a chain of its own, so that every step can be tested without touching Bitcoin.
+
+\section{Overview}
+
+The chain is defined by six sets of rules. Each one is a field of the consensus parameters:
+
+\begin{enumerate}[nosep]
+    \item \textbf{Signature sunset}: BIP~361 phases A and B, with a rescue path (Section~\ref{sec:sunset}).
+    \item \textbf{Starting balances}: a commitment to Bitcoin's unspent outputs at one block (Section~\ref{sec:snapshot}).
+    \item \textbf{Replay protection}: a fork identifier in every signature hash (Section~\ref{sec:replay}).
+    \item \textbf{Post-quantum outputs}: witness versions 3 and 4, with an optional weight discount for their signatures (Section~\ref{sec:outputs}).
+    \item \textbf{Merged mining}: proof of work supplied by Bitcoin miners (Section~\ref{sec:pow}).
+    \item \textbf{Difficulty}: adjusted every block (Section~\ref{sec:pow}).
+\end{enumerate}
+
+None of these is enabled on mainnet, testnet or signet. Section~\ref{sec:launch} lists what is deliberately left open.
+
+\subsection{Relation to Bitcoin}
+
+The chain is a fork, not a sidechain. There is no peg and no bridge:
+
+\begin{itemize}[nosep]
+    \item \textbf{Balances are copied, not moved.} The snapshot only reads Bitcoin's unspent outputs. Bitcoin is not changed, and bitcoin is never sent to this chain, locked or destroyed.
+    \item \textbf{The coins are separate.} After the snapshot block a holder has bitcoin on Bitcoin and an equal starting balance on this chain. Spending one does not affect the other. A claim on this chain leaves the holder's bitcoin where it was.
+    \item \textbf{There is no conversion.} The protocol cannot turn a coin of this chain into bitcoin, or bitcoin into a coin of this chain. Nothing is issued or burned when coins are claimed.
+    \item \textbf{The snapshot is taken once.} Bitcoin received after the snapshot block does not appear on this chain.
+    \item \textbf{Migration happens on this chain.} In this paper, ``migration'' means moving a copied balance from its old output type to a post-quantum output on this chain (Section~\ref{sec:sunset}). It does not make bitcoin on Bitcoin safe from a quantum computer.
+\end{itemize}
 
 \section{Threat Model}
 
-We consider an adversary with a cryptographically relevant quantum computer (CRQC). The adversary can:
+We assume an attacker who owns a quantum computer large enough to break elliptic-curve cryptography. The usual name is a cryptographically relevant quantum computer (CRQC). The attacker can:
 
 \begin{enumerate}[nosep]
-    \item Observe all on-chain data and all unconfirmed transactions.
-    \item Compute the discrete logarithm of any secp256k1 public key.
-    \item Produce valid ECDSA or Schnorr signatures for any exposed public key.
+    \item See everything on the chain and every unconfirmed transaction.
+    \item Compute the private key for any secp256k1 public key.
+    \item Produce valid ECDSA or Schnorr signatures for any public key that has been exposed.
 \end{enumerate}
 
-The adversary \emph{cannot}:
+The attacker \emph{cannot}:
 \begin{enumerate}[nosep]
-    \item Invert SHA-256 or RIPEMD-160, or find collisions in them. The two are not equal assumptions: Bitcoin's older address types commit to a 160-bit hash, for which a quantum search for one preimage costs on the order of $2^{80}$ evaluations, against $2^{128}$ for the 256-bit commitments of the outputs defined here.
-    \item Solve the lattice problems underlying ML-DSA, which FIPS~204 names as Module Learning With Errors and a variant of Module Short Integer Solution (SelfTargetMSIS), or break SHAKE-256, which ML-DSA uses internally. (Outputs held by SLH-DSA keys need none of these assumptions.)
+    \item Reverse SHA-256 or RIPEMD-160, or find collisions in them. The two are not equally strong. Bitcoin's older address types commit to a 160-bit hash, and a quantum search for one matching input costs on the order of $2^{80}$ evaluations. The outputs defined in this paper commit to a 256-bit hash, where the same search costs $2^{128}$.
+    \item Solve the lattice problems that ML-DSA relies on. FIPS~204 names them as Module Learning With Errors and a variant of Module Short Integer Solution (SelfTargetMSIS). The attacker also cannot break SHAKE-256, which ML-DSA uses internally. (Outputs held by SLH-DSA keys need none of these assumptions.)
     \item Control a majority of the hash power that secures the chain.
 \end{enumerate}
 
@@ -105,88 +139,131 @@ Hashed, fresh & At spend time & Mempool race \\
 \label{tab:exposure}
 \end{table}
 
-Because the chain starts from Bitcoin's balances, exposure on Bitcoin counts: a key revealed on Bitcoin before or after the snapshot is revealed here too.
+Table~\ref{tab:exposure} shows how exposed each kind of output is. What matters is when the public key becomes visible. Some outputs show it from the start. Others hide it behind a hash until the coin is spent.
 
-\section{Overview}
+The chain starts from Bitcoin's balances, so exposure on Bitcoin counts here too. A key revealed on Bitcoin, before or after the snapshot, is revealed on this chain as well.
 
-The chain is defined by the following rule sets, each a field of the consensus parameters:
+\section{Retiring Elliptic-Curve Signatures}
+\label{sec:sunset}
+
+A coin that can still be spent with an elliptic-curve signature can still be stolen by a quantum computer. The old signatures therefore have to be switched off at some point.
+
+The chain follows the two enforcement phases proposed in BIP~361~\cite{bip361}, which is a draft. Each phase starts at a height set in the chain parameters. The post-quantum outputs that coins move to are witness versions 3 and 4: version~3 is locked to one key and version~4 to a script. The chain is not a conforming implementation of that proposal: BIP~361's third phase is replaced by the rescue described below. BIP~361 does not endorse this chain or this rescue.
+
+\subsection{Phase A: Post-Quantum Outputs Only}
+
+From the phase~A height, coins can only be sent to post-quantum outputs. Every output of every transaction, coinbase included, must be one of two things: provably unspendable (\texttt{OP\_RETURN}), or one of the chain's two post-quantum output types (Section~\ref{sec:outputs}), that is, a 32-byte witness program of version~3 or version~4. Witness versions 5 to 16 are refused, and so are other program sizes of versions 3 and 4. They have no spending rules, so anyone could spend them. Existing outputs can still be spent, but only into post-quantum outputs.
+
+The rule fixes the type of a new output. It does not fix what a version~4 script contains. A script is its author's choice. One that contains no signature check, or an \texttt{OP\_SUCCESS} opcode, can be spent without a post-quantum signature. Wallets build scripts that require signatures. The consensus rules do not force them to.
+
+\subsection{Phase B: Signature Sunset}
+
+From the phase~B height, elliptic-curve signatures stop working. A script that runs an ECDSA or Schnorr signature check fails at that point. This applies everywhere: legacy scripts including \texttt{OP\_CHECKMULTISIG}, SegWit version~0, the taproot key path and tapscript.
+
+The script is aborted. Normally a script can carry on after a signature that is merely invalid. Here it cannot, so no script can turn the sunset into a success. Outputs that can only be spent with such a signature are frozen. A branch that runs no signature check, such as a hash lock, behaves as before. It was never protected by a signature.
+
+\subsection{Rescue}
+
+Some coins can still be moved after phase~B: those whose spending secret has never been published. Call that secret $s$. It is the data that the output's hash commits to: the public key behind a P2PKH or P2WPKH output, or the script behind a P2SH or P2WSH output. The rescue has three steps:
 
 \begin{enumerate}[nosep]
-    \item \textbf{Starting balances}: a commitment to Bitcoin's unspent outputs at one block (Section~\ref{sec:snapshot}).
-    \item \textbf{Replay protection}: a fork identifier in every signature hash (Section~\ref{sec:replay}).
-    \item \textbf{Post-quantum outputs}: witness versions 3 and 4, with an optional weight discount for their signatures (Section~\ref{sec:outputs}).
-    \item \textbf{Signature sunset}: BIP~361 phases A and B with a rescue path (Section~\ref{sec:sunset}).
-    \item \textbf{Merged mining}: auxiliary proof of work from Bitcoin blocks (Section~\ref{sec:pow}).
-    \item \textbf{Difficulty}: per-block adjustment (Section~\ref{sec:pow}).
+    \item \textbf{Commit.} The owner funds a version~4 output whose script begins with \texttt{<C> OP\_DROP}, where
+    $$C = H_{\text{PQRescue}}\bigl(s \,\|\, \text{outpoint} \,\|\, \text{SHA-256}(\text{outputs})\bigr).$$
+    $C$ reveals nothing about $s$.
+    \item \textbf{Wait.} The commitment must be buried under a fixed number of blocks.
+    \item \textbf{Reveal.} A transaction spends the commitment output together with the old output, pays to exactly the committed outputs, and reveals $s$. For that input the sunset is lifted, and nothing else is. The input must still satisfy its original script, signatures included.
 \end{enumerate}
 
-None of these is enabled on mainnet, testnet or signet. Section~\ref{sec:launch} lists what is deliberately left open.
+Knowing $s$ is therefore necessary but not sufficient. Someone who knows a shared script but holds none of its keys cannot rescue the output. All the commitment proves is that its author knew $s$ before $s$ became public.
+
+An attacker who sees $s$ in the reveal can compute the private key, but cannot use it at once. A competing spend needs its own commitment, buried by the same delay. A transaction that reveals before the delay has passed is rejected, and it is removed from the mempool after a reorganization.
+
+The protection is a head start as long as the delay. It is not an absolute guarantee, and it fails in two cases:
+
+\begin{itemize}[nosep]
+    \item The owner's reveal is broadcast but kept out of blocks for the length of the delay. An attacker who committed on seeing it can then compete.
+    \item A reorganization removes both the reveal and the commitment behind it after $s$ has been seen. Owner and attacker then start level.
+\end{itemize}
+
+The delay must be chosen with both cases in mind. Note also that for key-hash and P2SH outputs the secrecy of $s$ rests on a 160-bit hash.
+
+\subsection{Limits}
+
+The rescue protects only outputs whose key or script has appeared on neither chain. Taproot outputs and bare public keys cannot be rescued, because their keys are already public. BIP~361's phase~C, a proof of seed possession, is not implemented.
+
+Whether phase~B should ever take effect, and when, is the most contested question in this whole area. The implementation makes it a parameter and takes no position.
 
 \section{Starting Balances}
 \label{sec:snapshot}
 
 \subsection{Commitment}
 
-The chain parameters name a Bitcoin block and the hash of Bitcoin's unspent output set after that block. The hash is the one Bitcoin Core computes for its \texttt{dumptxoutset} and \texttt{gettxoutsetinfo} commands (\texttt{hash\_serialized\_3}) and commits to in its own assumeutxo parameters. It covers every outpoint, amount and script, and each output's height and coinbase flag. Anyone running Bitcoin Core can reproduce it.
+The chain parameters name one Bitcoin block. They also contain the hash of Bitcoin's full set of unspent outputs after that block. This is the same hash that Bitcoin Core computes for its \texttt{dumptxoutset} and \texttt{gettxoutsetinfo} commands (\texttt{hash\_serialized\_3}) and commits to in its own assumeutxo parameters. It covers every outpoint, amount and script, and each output's height and coinbase flag. Anyone who runs Bitcoin Core can reproduce it.
 
 \subsection{Loading}
 
-A node building its chainstate is given the snapshot file produced by \texttt{dumptxoutset}. The file is trusted for nothing:
+A node that builds its database for the first time is given the snapshot file that \texttt{dumptxoutset} produces. The node does not trust the file. It checks it as follows:
 
 \begin{enumerate}[nosep]
-    \item The file is read once and hashed completely before anything is written. A different base block, a different hash, a truncated file or trailing data is refused.
-    \item The outputs are written to the coins database as ordinary outputs of height~0, and hashed again while writing. Both hashes are taken over the records as Bitcoin serialized them, with their original heights and coinbase flags; only the stored copies are normalized. The coins database of this chain therefore does not itself hash to the committed value, and the committed value is not the hash of the file, which also holds metadata.
-    \item A marker records the snapshot hash. A data directory built from other balances is refused.
+    \item The node reads the whole file once and hashes it before it writes anything. It refuses a file with a different base block, a different hash, missing data or extra data at the end.
+    \item The node writes the outputs to its coins database as ordinary outputs of height~0, and hashes them a second time while writing. Both hashes are taken over the records exactly as Bitcoin serialized them, with their original heights and coinbase flags. Only the stored copies are normalized. Two things follow. The coins database of this chain does not itself hash to the committed value. And the committed value is not the hash of the file, because the file also holds metadata.
+    \item The node stores a marker with the snapshot hash. It refuses a data directory that was built from other balances.
 \end{enumerate}
 
-The file is needed again only when the chainstate is rebuilt. The chain's own genesis block is block~0; the snapshot is its initial state, not a block.
+The file is needed again only if the database is rebuilt. The chain has its own genesis block, block~0. The snapshot is the chain's starting state, not a block.
 
 \subsection{Continuity}
 
-A height offset equal to the snapshot block's height is added wherever Bitcoin's height has a meaning that must continue:
+Some of Bitcoin's rules depend on the block height, and they must carry on where Bitcoin left off. For these rules the chain adds an offset, equal to the height of the snapshot block, to its own height:
 
 \begin{itemize}[nosep]
-    \item \textbf{Subsidy.} Block rewards follow Bitcoin's halving schedule from the snapshot height on, so the supply limit is unchanged.
-    \item \textbf{Absolute lock times.} A lock time that is a height is compared with the chain height plus the offset. Outputs locked with \texttt{OP\_CHECKLOCKTIMEVERIFY} unlock when they would have on Bitcoin.
+    \item \textbf{Subsidy.} Block rewards follow Bitcoin's halving schedule from the snapshot height on. The supply limit is unchanged.
+    \item \textbf{Absolute lock times.} A lock time given as a height is compared with the chain height plus the offset. Outputs locked with \texttt{OP\_CHECKLOCKTIMEVERIFY} unlock when they would have unlocked on Bitcoin.
 \end{itemize}
 
-Relative lock times count from this chain's genesis block; an output's age on Bitcoin is not carried over, and coinbase outputs in the snapshot are spendable immediately.
+Relative lock times are different. They count from this chain's genesis block, and an output's age on Bitcoin is not carried over. Coinbase outputs in the snapshot can be spent immediately.
 
 \subsection{Claiming}
 
-Outputs keep their scripts, so the keys that control them on Bitcoin control them here. The \texttt{claimcoins} command takes output descriptors with private keys, scans the unspent output set for everything they control, and returns one signed transaction that moves it to a given address. It does not broadcast and does not store keys. The same can be done with partially signed transactions (Section~\ref{sec:replay}).
+Outputs keep their scripts. The keys that control a coin on Bitcoin therefore control it here. The \texttt{claimcoins} command makes claiming simple. It takes output descriptors with private keys, finds every unspent output they control, and returns one signed transaction that moves everything to a given address. It does not broadcast the transaction and it does not store the keys. The same can be done with partially signed transactions (Section~\ref{sec:replay}).
 
 \section{Replay Protection}
 \label{sec:replay}
 
-Without further rules a transaction valid on one chain would be valid on the other, and claiming here would endanger a holder's bitcoin. The chain therefore has a fork identifier $f$ ($1 \le f < 2^{23}$) that enters every signature hash:
+Two chains that share balances have a problem. Without extra rules, a transaction that is valid on one chain is valid on the other. Someone could copy a claim made here and use it to move the holder's real bitcoin. This is called a replay.
+
+To prevent it, the chain has a fork identifier $f$ ($1 \le f < 2^{23}$). The identifier is mixed into the hash that every signature signs:
 
 \begin{itemize}[nosep]
-    \item \textbf{ECDSA.} The signature's hash type must have bit \texttt{0x40} set. The BIP~143 digest~\cite{bip143} is used for all inputs, including pre-SegWit ones, with $f \ll 8$ combined into the serialized hash type. This is the construction Bitcoin Cash and Bitcoin Gold deployed.
+    \item \textbf{ECDSA.} The signature's hash type must have bit \texttt{0x40} set. The BIP~143 digest~\cite{bip143} is used for all inputs, including pre-SegWit ones, and $f \ll 8$ is combined into the serialized hash type. Bitcoin Cash and Bitcoin Gold deployed the same construction.
     \item \textbf{Schnorr, ML-DSA and SLH-DSA.} The signature hash $h$ is replaced by a tagged hash of $f \,\|\, h$ under the tag \texttt{ForkSighash}.
 \end{itemize}
 
-Signatures made for Bitcoin are invalid here and signatures made here are invalid on Bitcoin, for every output type and in both directions.
+As a result, a signature made for Bitcoin is invalid here, and a signature made here is invalid on Bitcoin. This holds for every output type and in both directions.
 
-Two limits apply. First, $f$ must not be zero, and the software refuses to start with zero. With $f = 0$ an ECDSA signature over a SegWit input would sign the digest Bitcoin computes for hash type \texttt{0x41}; Bitcoin's relay policy rejects that hash type but its consensus rules do not, so a miner could replay the spend. Second, the separation is a property of signatures: an output that can be spent without one, such as a bare hash lock, can be spent by the same transaction on both chains, as on any fork.
+There are two limits.
 
-A consequence is that every signature now commits to the amount of the output it spends and to the script being executed (the script code of BIP~143, which for a script-hash output is the revealed script and not the output's own script). Partially signed transactions may therefore describe a pre-SegWit input by its output alone, which is necessary for snapshot outputs: the transactions that created them do not exist on this chain.
+First, $f$ must not be zero, and the software refuses to start if it is. With $f = 0$, an ECDSA signature for a SegWit input would sign the same digest that Bitcoin computes for hash type \texttt{0x41}. Bitcoin's relay policy rejects that hash type, but its consensus rules do not. A miner could therefore replay the spend.
+
+Second, the protection works through signatures. An output that can be spent without a signature, such as a bare hash lock, can be spent by the same transaction on both chains. This is true of any fork.
+
+The design has a useful side effect. Every signature now commits to the amount of the output it spends and to the script being run. (This is the script code of BIP~143. For a script-hash output it is the revealed script, not the output's own script.) A partially signed transaction can therefore describe a pre-SegWit input by its output alone. Snapshot outputs need this, because the transactions that created them do not exist on this chain.
 
 \section{Post-Quantum Outputs}
 \label{sec:outputs}
 
-The chain adds two output types as witness programs in the sense of BIP~141~\cite{bip141}, under witness versions that Bitcoin leaves undefined.
+The chain adds two output types. Both are witness programs in the sense of BIP~141~\cite{bip141}, and they use witness versions that Bitcoin leaves undefined.
 
 \subsection{Signature Algorithms}
 
-Both output types accept two signature algorithms. The holder of a key chooses one when the key is made:
+Both output types accept two signature algorithms. The holder picks one when the key is created:
 
 \begin{itemize}[nosep]
-    \item \textbf{ML-DSA-65}, as specified in FIPS~204~\cite{fips204} (the standardized form of CRYSTALS-Dilithium~\cite{dilithium}), at NIST security category~3. Its security rests on lattice problems. It is the default.
-    \item \textbf{SLH-DSA-SHA2-128s}, as specified in FIPS~205~\cite{fips205}, at NIST security category~1. Its security rests on SHA-256 alone, which Bitcoin already depends on.
+    \item \textbf{ML-DSA-65}, specified in FIPS~204~\cite{fips204}. It is the standardized form of CRYSTALS-Dilithium~\cite{dilithium} and sits at NIST security category~3. Its security rests on lattice problems. It is the default.
+    \item \textbf{SLH-DSA-SHA2-128s}, specified in FIPS~205~\cite{fips205}, at NIST security category~1. Its security rests on SHA-256 alone, which Bitcoin already depends on.
 \end{itemize}
 
-The implementation links against liboqs~\cite{liboqs} for both.
+The implementation uses the liboqs library~\cite{liboqs} for both.
 
 \begin{table}[!htb]
 \centering
@@ -204,24 +281,42 @@ Signature & 3,309 & 7,856 & 64 \\
 \label{tab:sizes}
 \end{table}
 
-The two make different trades. ML-DSA-65 has the smaller spend and signs in well under a millisecond, but lattice-based cryptography is younger than hash functions. SLH-DSA-SHA2-128s makes no assumption beyond the hash function; it pays with a signature 2.4 times the size, a lower security category, and signing that takes on the order of a second (verification is fast). The larger SLH-DSA parameter sets have signatures of 16 to 50~kB and are not accepted. FN-DSA has smaller signatures than either but needs floating-point arithmetic when signing.
+The two algorithms make different trades (Table~\ref{tab:sizes}).
 
-\paragraph{Why not SHRINCS.} SHRINCS~\cite{shrincs}, proposed by Jonas Nick for Bitcoin, is the most attractive alternative and deserves an explicit answer. It rests on the same assumption as SLH-DSA, a secure hash function, and joins two paths under one public key: a stateful path, a tree of one-time signatures, and a stateless path for a signer that has lost its state. In the original proposal a stateful signature is 324 bytes and grows by 16 bytes with each further signature, and the author expects one or two signatures per key for an ordinary wallet; the working group's first draft specification~\cite{shrincsdraft} gives 48-byte public keys, stateful signatures from 548 bytes and a stateless signature of 5,777 bytes, at NIST security category~1. A spend can thus be about a tenth the size of an ML-DSA spend. A seed phrase remains a sufficient backup: a device restored from the phrase marks its state as lost and signs on the stateless path only, and a signer in doubt can always do the same. These are real merits, and for a single device that keeps its state securely, which is the assumption the proposal states, the design is sound.
+ML-DSA-65 gives the smaller transaction and signs in well under a millisecond. Its weakness is age: lattice-based cryptography is younger than hash functions and less studied.
 
-It is not accepted here because the stateful path depends on a counter, and the counter is a security problem. Every signature on that path must use a one-time key that has never been used before; the signer keeps a counter of the next unused one, and, as the draft itself says, an adversary who observes two signatures made with the same counter value can forge a third. The proposal names secure state management as its main downside. The stateless path protects a signer that \emph{knows} its state is gone. It does not protect a signer that wrongly believes its state is current:
+SLH-DSA-SHA2-128s assumes nothing beyond the hash function. It pays for that in three ways. Its signature is 2.4 times the size. Its security category is lower. And signing takes on the order of a second, although verifying is fast.
+
+Two other options were left out. The larger SLH-DSA parameter sets have signatures of 16 to 50~kB and are not accepted. FN-DSA has smaller signatures than either algorithm, but it needs floating-point arithmetic when signing.
+
+\paragraph{Why not SHRINCS.} SHRINCS~\cite{shrincs}, proposed by Jonas Nick for Bitcoin, is the most attractive alternative, so we explain why it is not used.
+
+Like SLH-DSA, it relies only on a secure hash function. It joins two ways of signing under one public key. The first is \emph{stateful}: the signer works through a tree of one-time signatures and must remember which ones it has used. The second is \emph{stateless}, for a signer that has lost that memory.
+
+Its signatures are small. In the original proposal a stateful signature is 324 bytes and grows by 16 bytes with each further signature, and the author expects an ordinary wallet to make one or two signatures per key. The working group's first draft specification~\cite{shrincsdraft} gives 48-byte public keys, stateful signatures from 548 bytes and a stateless signature of 5,777 bytes, at NIST security category~1. A spend can therefore be about a tenth the size of an ML-DSA spend.
+
+A seed phrase is still a sufficient backup. A device restored from the phrase marks its state as lost and signs on the stateless path only, and a signer in doubt can always do the same. For a single device that keeps its state securely, which is the assumption the proposal states, the design is sound.
+
+We do not accept it here because the stateful path depends on a counter, and the counter is a security risk. Every signature on that path must use a one-time key that has never been used before. The signer keeps a counter that points to the next unused one. As the draft itself says, an attacker who sees two signatures made with the same counter value can forge a third. The proposal names secure state management as its main downside.
+
+The stateless path protects a signer that \emph{knows} its state is gone. It does not protect a signer that wrongly believes its state is current:
 
 \begin{itemize}[nosep]
-    \item \textbf{Two devices.} A desktop wallet and a mobile wallet restored from the same phrase each hold a copy of the counter and cannot see each other's signatures. Unless both are told never to use the stateful path, they reuse one-time keys. The rule ``one seed, one stateful signer'' cannot be enforced by a protocol; it has to be kept by users.
-    \item \textbf{Copies of the state.} A wallet file copied to a second machine, a restored file backup, a virtual machine snapshot and a phone migration all carry an old counter that looks valid.
-    \item \textbf{Hardware.} A signing device must write the new counter to durable storage before it releases a signature, and must survive power loss, flash wear and rollback of that storage. This is harder to build and to audit than a signer with no state, and a fault costs the key.
-    \item \textbf{Maturity.} By its authors' own account the scheme is prototype cryptography that still needs peer review, with security proofs in progress, parameters not final, and a draft that is not yet ready to be submitted as a BIP; they advise against production use. That is the normal state of new work and not a criticism of it, but a chain that holds value cannot build on it yet.
+    \item \textbf{Two devices.} A desktop wallet and a mobile wallet restored from the same phrase each hold a copy of the counter, and neither can see the other's signatures. Unless both are told never to use the stateful path, they will reuse one-time keys. The rule ``one seed, one stateful signer'' cannot be enforced by a protocol. Users have to keep it.
+    \item \textbf{Copies of the state.} A wallet file copied to a second machine, a restored backup, a virtual machine snapshot and a phone migration all carry an old counter that looks valid.
+    \item \textbf{Hardware.} A signing device must save the new counter to durable storage before it releases a signature. It must also survive power loss, worn-out flash memory and rollback of that storage. This is harder to build and to audit than a signer with no state, and a fault costs the key.
+    \item \textbf{Maturity.} By its authors' own account, the scheme is prototype cryptography that still needs peer review. Security proofs are in progress and parameters are not final. A draft BIP was opened for review in December 2026 and has not been merged~\cite{shrincsbip}. The authors advise against production use. That is normal for new work, but a chain that holds value cannot build on it yet.
 \end{itemize}
 
-A mistake of this kind is silent and cannot be undone: the coins can be taken by anyone who saw both signatures. The older stateful schemes XMSS and LMS~\cite{sp800208} have the same counter without a stateless path, and NIST permits them only in hardware that cannot export the key. SLH-DSA removes the counter altogether, at the price of a larger signature, and this chain pays that price. Because the algorithm is selected by the size of the revealed public key, a scheme such as SHRINCS could later be added as a further key size without a new output type, once it is standardized and wallets have shown that they can keep its state.
+A mistake of this kind is silent and cannot be undone. Anyone who saw both signatures can take the coins. The older stateful schemes XMSS and LMS~\cite{sp800208} have the same counter and no stateless path, and NIST permits them only in hardware that cannot export the key. SLH-DSA removes the counter altogether. The price is a larger signature, and this chain pays it.
 
-\paragraph{Selecting the algorithm.} An output commits to the SHA-256 hash of a public key and to nothing else. The algorithm is selected by the size of the public key revealed in the spend: 1,952 bytes means ML-DSA-65 and 32 bytes means SLH-DSA-SHA2-128s; any other size is invalid. The signature must then have exactly the size of that algorithm, optionally followed by one hash type byte. Consequently addresses and outputs are identical for both algorithms, the choice is not visible on chain until the output is spent, and a signature of one algorithm can never satisfy a key of the other.
+The algorithm is selected by the size of the revealed public key, so a scheme such as SHRINCS could be added later as a further key size, without a new output type. That would make sense once it is standardized and wallets have shown that they can keep its state safely.
 
-This is a choice, not a hybrid: each key is protected by one algorithm. A holder who wants a coin to stay safe unless \emph{both} assumptions fail can use a version~4 script that requires a signature from a key of each algorithm.
+\paragraph{Selecting the algorithm.} An output commits to the SHA-256 hash of a public key and to nothing else. The algorithm is selected by the size of the public key that the spend reveals. A key of 1,952 bytes means ML-DSA-65. A key of 32 bytes means SLH-DSA-SHA2-128s. Any other size is invalid. The signature must then have exactly the size of that algorithm, optionally followed by one hash type byte.
+
+Three things follow. Addresses and outputs look identical for both algorithms. The choice is not visible on the chain until the output is spent. And a signature of one algorithm can never satisfy a key of the other.
+
+Each key is protected by one algorithm only. A holder who wants a coin to stay safe unless \emph{both} assumptions fail can use a version~4 script that requires a signature from a key of each algorithm.
 
 \subsection{Witness Version 3: Key Hash}
 
@@ -230,7 +325,7 @@ scriptPubKey: OP_3 <SHA-256(public key)>
 witness:      <signature> <public key>
 \end{lstlisting}
 
-The public key is revealed only when the output is spent. Verification checks that the witness has exactly two items, or three when the third is an annex, that the public key hashes to the program, and that the signature is valid. The script interpreter is not involved, so its element size limits do not apply. Addresses are bech32m~\cite{bip350} and begin with \texttt{bc1r} on a network with Bitcoin's prefix.
+This is the simple case: one key controls the coin. The public key is revealed only when the output is spent. To verify a spend, a node checks three things: that the witness has exactly two items (or three when the third is an annex), that the public key hashes to the program, and that the signature is valid. The script interpreter is not involved, so its limits on element size do not apply. Addresses use bech32m~\cite{bip350} and begin with \texttt{bc1r} on a network with Bitcoin's prefix.
 
 \subsection{Witness Version 4: Script Hash}
 
@@ -239,21 +334,25 @@ scriptPubKey: OP_4 <SHA-256(script)>
 witness:      <inputs...> <script>
 \end{lstlisting}
 
-The script runs under the rules of BIP~342 tapscript~\cite{bip342} (\texttt{OP\_SUCCESS} opcodes, minimal \texttt{IF}, \texttt{OP\_CHECKSIGADD}, no \texttt{OP\_CHECKMULTISIG}), with post-quantum signatures in place of Schnorr:
+This is the flexible case: a script controls the coin. The script runs under the rules of BIP~342 tapscript~\cite{bip342} (\texttt{OP\_SUCCESS} opcodes, minimal \texttt{IF}, \texttt{OP\_CHECKSIGADD}, no \texttt{OP\_CHECKMULTISIG}), with post-quantum signatures in place of Schnorr:
 
 \begin{itemize}[nosep]
-    \item \texttt{OP\_CHECKSIG}, \texttt{OP\_CHECKSIGVERIFY} and \texttt{OP\_CHECKSIGADD} take a 32-byte public key hash from the script and one witness item holding the public key followed by the signature. The size of the item selects the algorithm (5,261 or 5,262 bytes for ML-DSA-65; 7,888 or 7,889 bytes for SLH-DSA-SHA2-128s), and the keys of one script may use different algorithms. An empty item means ``no signature''.
+    \item \texttt{OP\_CHECKSIG}, \texttt{OP\_CHECKSIGVERIFY} and \texttt{OP\_CHECKSIGADD} take a 32-byte public key hash from the script, and one witness item that holds the public key followed by the signature. The size of the item selects the algorithm: 5,261 or 5,262 bytes for ML-DSA-65, and 7,888 or 7,889 bytes for SLH-DSA-SHA2-128s. The keys of one script may use different algorithms. An empty item means ``no signature''.
     \item Witness items may be up to 7,889 bytes.
-    \item Each signature check with a non-empty item consumes 1,000 units of the input's validation weight budget, charged before the signature is verified, as in BIP~342 (which charges 50). The budget is the size of the witness plus 50, so verification cost is bounded by witness size. A non-empty item that does not verify fails the script.
+    \item Each signature check with a non-empty item uses up 1,000 units of the input's validation weight budget. The charge is made before the signature is verified, as in BIP~342 (which charges 50). The budget is the size of the witness plus 50, so the cost of verification is bounded by the size of the witness. A non-empty item that does not verify fails the script.
 \end{itemize}
 
-This gives $k$-of-$n$ multisignature, timelocks and hash locks. Keeping key hashes rather than keys in the script keeps unrevealed keys of unused branches and absent signers off the chain.
+Together this gives $k$-of-$n$ multisignature, timelocks and hash locks. The script holds key hashes, not keys. The keys of unused branches and of signers who did not sign therefore never appear on the chain.
+
+\paragraph{Why not P2MR.} We needed signatures working end to end, BIP~360~\cite{bip360} does not provide them, and a plain key hash and script hash were the shortest path to a testable chain. P2MR's tree is better for complex scripts, and adopting it before a launch is an open option, not a rejected one.
 
 \subsection{Signature Hash}
 
-The signature hash is the same for both algorithms. It follows BIP~341~\cite{bip341} with a distinct tag (\texttt{PQSighash}), epoch byte~1, and a spend type that encodes the witness version. For version~4 it also commits to the script hash and the code separator position. It is then bound to the chain as in Section~\ref{sec:replay}.
+The signature hash is the same for both algorithms. It follows BIP~341~\cite{bip341}, with a distinct tag (\texttt{PQSighash}), epoch byte~1, and a spend type that encodes the witness version. For version~4 it also commits to the script hash and the code separator position. It is then bound to the chain as described in Section~\ref{sec:replay}.
 
 \subsection{Size}
+
+Table~\ref{tab:txsize} compares the size of a simple payment.
 
 \begin{table}[!htb]
 \centering
@@ -276,15 +375,15 @@ At 4,000,000 weight units and without further rules, a block holds about 700 sim
 
 \subsection{Witness Discount}
 
-SegWit weighs witness bytes at a quarter of other bytes. The chain can extend that principle to post-quantum signature material by a factor $N$ ($1 \le N \le 8$), a chain parameter. The block weight limit itself is unchanged.
+SegWit counts witness bytes at a quarter of the weight of other bytes. The chain can extend that idea to post-quantum signatures and public keys, by a factor $N$ ($1 \le N \le 8$). The factor is a chain parameter. The block weight limit itself does not change.
 
 \begin{itemize}[nosep]
-    \item \textbf{What is discounted.} For a version~3 input, the signature and the public key, each with the length prefix of its witness item. For a version~4 input, likewise with their length prefixes, witness items the size of a public key with a signature of either algorithm, at most one per signature-checking opcode in the script. The script, other inputs to it and an annex are not discounted, nor is any other kind of input.
+    \item \textbf{What is discounted.} For a version~3 input: the signature and the public key, each with the length prefix of its witness item. For a version~4 input: witness items that have the size of a public key with a signature of either algorithm, also with their length prefixes, and at most one per signature-checking opcode in the script. Nothing else is discounted: not the script, not its other inputs, not an annex, and no other kind of input.
     \item \textbf{How.} The discountable bytes $d$ of a transaction weigh $\lceil d/N \rceil$ instead of $d$.
-    \item \textbf{No script execution.} The rule depends only on the shape of the witness and on the type of the output spent, so nodes that skip signature checks for old blocks compute the same weight.
+    \item \textbf{No script execution.} The rule depends only on the shape of the witness and on the type of the output spent. Nodes that skip signature checks for old blocks therefore compute the same weight.
 \end{itemize}
 
-Because the weight depends on the outputs spent, the block limit is enforced when a block is connected; before that only the bound $N \times 4{,}000{,}000$ on undiscounted weight is checked. The mempool, fee rates, the miner and the wallet's fee estimate use the discounted weight.
+The weight depends on the outputs being spent, so the block limit can only be enforced when a block is connected to the chain. Before that, a node checks only that the undiscounted weight is at most $N \times 4{,}000{,}000$. The mempool, fee rates, the miner and the wallet's fee estimate all use the discounted weight.
 
 \begin{table}[!htb]
 \centering
@@ -304,74 +403,43 @@ $N$ & \textbf{WU} & \textbf{Fit} & \textbf{WU} & \textbf{Fit} & \textbf{block} \
 \label{tab:discount}
 \end{table}
 
-The cost is block size: bandwidth, storage and synchronization time grow with the largest block. A version~4 script can also earn the discount for signature-sized items in branches that are not executed, which lowers the price of arbitrary data of that shape; the size bound still holds.
-
-\section{Retiring Elliptic-Curve Signatures}
-\label{sec:sunset}
-
-The chain follows the two enforcement phases proposed in BIP~361~\cite{bip361}, a draft, as heights in the chain parameters. It is not a conforming implementation of that proposal: its third phase is replaced by the rescue described below, and BIP~361 does not endorse this chain or this rescue.
-
-\subsection{Phase A: Post-Quantum Outputs Only}
-
-From the phase~A height, every output of every transaction, coinbase included, must be provably unspendable (\texttt{OP\_RETURN}) or one of the two output types defined above: a 32-byte witness program of version~3 or version~4. Witness versions 5 to 16, and other program sizes of versions 3 and 4, are refused, because they have no spending rules and anyone could spend them. Existing outputs can still be spent, but only into post-quantum outputs.
-
-The rule fixes the type of a new output, not the content of a version~4 script. A script is its author's choice: one that contains no signature check, or an \texttt{OP\_SUCCESS} opcode, can be spent without a post-quantum signature. Wallets build scripts that require signatures; the consensus rules do not force them to.
-
-\subsection{Phase B: Signature Sunset}
-
-From the phase~B height, a script that executes an ECDSA or Schnorr signature check fails at that point, in every context: legacy scripts including \texttt{OP\_CHECKMULTISIG}, SegWit version~0, taproot key path and tapscript. The script is aborted; it cannot continue past the check as it can past a signature that is merely invalid, so a script cannot turn the sunset into a success. Outputs that can only be spent with such a signature are frozen. A branch that executes no signature check, such as a hash lock, behaves as before: it was never protected by a signature.
-
-\subsection{Rescue}
-
-After phase~B an output whose spending secret has never been published can still be moved. Let $s$ be the data that its hash commits to: the public key behind a P2PKH or P2WPKH output, or the script behind a P2SH or P2WSH output.
-
-\begin{enumerate}[nosep]
-    \item \textbf{Commit.} The owner funds a version~4 output whose script begins with \texttt{<C> OP\_DROP}, where
-    $$C = H_{\text{PQRescue}}\bigl(s \,\|\, \text{outpoint} \,\|\, \text{SHA-256}(\text{outputs})\bigr).$$
-    $C$ reveals nothing about $s$.
-    \item \textbf{Wait.} The commitment must be buried by a fixed number of blocks.
-    \item \textbf{Reveal.} A transaction spends the commitment output together with the old output, with exactly the committed outputs, and reveals $s$. For that input the sunset is lifted and nothing else: the input must still satisfy its original script, signatures included.
-\end{enumerate}
-
-Knowing $s$ is therefore necessary but not sufficient. A party who knows a shared script but holds none of its keys cannot rescue the output, and what the commitment proves is only that its author knew $s$ before $s$ was public.
-
-An adversary who sees $s$ in the reveal can compute the private key, but cannot use it at once: a competing spend needs its own commitment, buried by the same delay. Transactions that reveal before the delay are rejected and are evicted from the mempool after a reorganization. The protection is a head start of the length of the delay, not an absolute guarantee, and it fails in two cases. If the owner's reveal is broadcast but kept out of blocks for the length of the delay, an adversary who committed on seeing it can compete. If a reorganization removes both the reveal and the commitment behind it after $s$ has been seen, owner and adversary start level. The delay must be chosen with both in mind. For key-hash and P2SH outputs the secrecy of $s$ rests on a 160-bit hash.
-
-\subsection{Limits}
-
-The rescue protects only outputs whose key or script has appeared on neither chain. Taproot outputs and bare public keys cannot be rescued, because their keys are public already; BIP~361's phase~C, a proof of seed possession, is not implemented. Whether and when phase~B should take effect is the most contentious question in this design space. The implementation makes it a parameter and takes no position.
+The discount is paid for in block size (Table~\ref{tab:discount}): bandwidth, storage and synchronization time all grow with the largest possible block. A version~4 script can earn the discount for signature-sized items in branches that are never run. That lowers the price of storing arbitrary data of that shape. The size bound still holds.
 
 \section{Proof of Work}
 \label{sec:pow}
 
 \subsection{Merged Mining}
 
-A new chain with its own hash power is cheap to attack. From a configured height, a block may instead carry an auxiliary proof of work in the format Namecoin established~\cite{namecoin}: a Bitcoin block header, its coinbase transaction, and merkle branches showing that the coinbase commits to this chain's block hash. The block is valid if the Bitcoin header's hash meets this chain's target. The header need not belong to a block of Bitcoin's chain; any header in Bitcoin's format that meets the target counts, so the chain is secured by the work miners actually point at it and not by Bitcoin's total. Bitcoin miners can thus secure the chain with work they already do.
+A new chain with its own small amount of hash power is cheap to attack. Merged mining avoids this by letting Bitcoin miners secure the chain with work they already do.
+
+From a configured height, a block may carry an auxiliary proof of work in the format that Namecoin established~\cite{namecoin}. The proof has three parts: a Bitcoin block header, its coinbase transaction, and merkle branches showing that the coinbase commits to this chain's block hash. The block is valid if the hash of the Bitcoin header meets this chain's target.
+
+The header does not have to belong to a block that Bitcoin accepted. Any header in Bitcoin's format that meets the target counts. The chain is therefore secured by the work miners actually point at it, not by Bitcoin's total hash power.
 
 \begin{itemize}[nosep]
-    \item Every block from that height carries the chain's identifier (1 to 8,191) in the upper bits of its version. A parent header carrying the same identifier is refused, so the chain's blocks cannot serve as their own proof.
-    \item The commitment must appear exactly once in the parent coinbase, and the chain's slot in a tree shared with other merge-mined chains is fixed by its identifier, so one parent block cannot prove two blocks of this chain.
+    \item Every block from that height carries the chain's identifier (1 to 8,191) in the upper bits of its version. A parent header that carries the same identifier is refused, so the chain's blocks cannot serve as their own proof.
+    \item The commitment must appear exactly once in the parent coinbase. The chain's slot in a tree shared with other merge-mined chains is fixed by its identifier. One parent block therefore cannot prove two blocks of this chain.
     \item The block hash covers the 80-byte header only. Proofs are stored with the block index and relayed with headers.
 \end{itemize}
 
-Pools use two commands: \texttt{createauxblock} returns the hash to commit to and the target; \texttt{submitauxblock} takes the proof.
+Mining pools use two commands. \texttt{createauxblock} returns the hash to commit to and the target. \texttt{submitauxblock} takes the finished proof.
 
 \subsection{Difficulty}
 
-Hash power on a merge-mined chain can arrive and leave abruptly. The target is recomputed for every block with ASERT (\texttt{aserti3-2d})~\cite{asert}: it follows from an anchor block's target and from how far the chain is ahead of or behind a ten-minute schedule, doubling or halving for each half-life of drift. The half-life is a parameter, two days by default.
+On a merge-mined chain, hash power can arrive and leave suddenly. The chain therefore recomputes the target for every block, using the ASERT algorithm (\texttt{aserti3-2d})~\cite{asert}. The target follows from two things: the target of an anchor block, and how far the chain is ahead of or behind a ten-minute schedule. For each half-life of drift, the target doubles or halves. The half-life is a parameter, two days by default.
 
 \section{Wallet}
 
 \begin{itemize}[nosep]
-    \item \textbf{Keys.} Post-quantum keys of either algorithm are derived from the wallet's BIP~32 master key~\cite{bip32}: the private key at the hardened path \texttt{m/83696968'/a'/c'/0'/change'/index'} ($a$ is 204 for ML-DSA-65 and 205 for SLH-DSA-SHA2-128s, $c$ the coin type) gives BIP~85 entropy~\cite{bip85}, whose first 32 or 48 bytes are the seed of key generation in FIPS~204 or FIPS~205. A wallet restored from the master key, or from the seed phrase behind it, therefore has the same keys; it keeps 20 keys beyond the last one in use derived, as in BIP~44. Keys are stored in the wallet's database and used only by the wallet that owns them. In an encrypted wallet the secret keys are encrypted with the wallet's master key and held in memory only while the wallet is unlocked.
-    \item \textbf{Addresses and change.} From phase~A the wallet returns post-quantum addresses and change regardless of the type requested, and after phase~B it no longer selects frozen outputs.
+    \item \textbf{Keys.} A seed phrase is enough to back up post-quantum keys. Keys of either algorithm are derived from the wallet's BIP~32 master key~\cite{bip32}. The private key at the hardened path \texttt{m/83696968'/a'/c'/0'/change'/index'} gives BIP~85 entropy~\cite{bip85}. Here $a$ is 204 for ML-DSA-65 and 205 for SLH-DSA-SHA2-128s, and $c$ is the coin type. The first 32 or 48 bytes of that entropy are the seed for key generation in FIPS~204 or FIPS~205. A wallet restored from the master key, or from the seed phrase behind it, therefore has the same keys. As in BIP~44, it keeps 20 keys derived beyond the last one in use. Keys are stored in the wallet's database and used only by the wallet that owns them. In an encrypted wallet the secret keys are encrypted with the wallet's master key and are held in memory only while the wallet is unlocked.
+    \item \textbf{Addresses and change.} From phase~A the wallet returns post-quantum addresses and change, whatever type is requested. After phase~B it no longer selects frozen outputs.
     \item \textbf{Commands.} \texttt{getpqaddress}; \texttt{createpqmultisig} for $k$-of-$n$ version~4 addresses; \texttt{signpqraw}, which signs version~3 inputs and adds one signer's signatures to version~4 inputs; \texttt{createpqrescue} for the rescue; \texttt{claimcoins}.
-    \item \textbf{PSBT.} Post-quantum public keys and signatures are carried in two proprietary per-input PSBT fields~\cite{bip174}, keyed by the hash of the public key. The wallet adds them for its own keys through \texttt{walletprocesspsbt}; separate signers' PSBTs combine; the finalizer builds the witness for version~3 and version~4 inputs. \texttt{pqupdatepsbt} adds the script of a version~4 output. One PSBT can mix post-quantum, ECDSA and Schnorr inputs.
+    \item \textbf{PSBT.} Post-quantum public keys and signatures travel in two proprietary per-input PSBT fields~\cite{bip174}, keyed by the hash of the public key. The wallet adds them for its own keys through \texttt{walletprocesspsbt}. PSBTs from separate signers can be combined, and the finalizer builds the witness for version~3 and version~4 inputs. \texttt{pqupdatepsbt} adds the script of a version~4 output. One PSBT can mix post-quantum, ECDSA and Schnorr inputs.
 \end{itemize}
 
 \section{Implementation and Testing}
 
-The implementation is a modification of Bitcoin Core. Consensus changes are in the script interpreter, block and header validation, proof of work, block serialization and chainstate initialization; the rest is wallet, RPC and peer-to-peer plumbing.
+The implementation is a modified Bitcoin Core. The consensus changes are in the script interpreter, block and header validation, proof of work, block serialization and chainstate initialization. The rest is wallet, RPC and peer-to-peer code.
 
 \begin{table}[!htb]
 \centering
@@ -399,66 +467,77 @@ The implementation is a modification of Bitcoin Core. Consensus changes are in t
 \label{tab:tests}
 \end{table}
 
-Bitcoin Core's unit tests pass with a few expectations updated for the new output types and the sunset flag. Its functional tests pass as well; the six that assert that witness versions 3 and 4 are undefined, or that enumerate deployments, script flags and command categories, had their expected values updated. Fuzz targets have not been run. All testing has been on regtest.
+Table~\ref{tab:tests} lists the tests written for the new rules. Bitcoin Core's own unit tests pass, with a few expectations updated for the new output types and the sunset flag. Its functional tests pass as well. Six of them assert that witness versions 3 and 4 are undefined, or list deployments, script flags and command categories, and their expected values were updated. Fuzz targets have not been run. All testing has been on regtest.
 
 \section{Security Considerations}
 
 \begin{itemize}[nosep]
-    \item \textbf{Post-quantum security} reduces, for an output held by an ML-DSA-65 key, to the hardness of the Module-LWE and Module-SIS problems named in FIPS~204 and to SHAKE-256 (see Section~\ref{sec:lattice} for recent results on Module-LWE), and for an output held by an SLH-DSA-SHA2-128s key, to the security of SHA-256; in both cases also to the preimage and collision resistance of SHA-256 for the output commitments.
-    \item \textbf{Snapshot integrity} reduces to SHA-256 and to the correctness of the committed hash, which every Bitcoin Core node can recompute.
-    \item \textbf{Replay} is excluded by construction for every spend that needs a signature, given a nonzero fork identifier (Section~\ref{sec:replay}).
-    \item \textbf{Proof of work} is as strong as the share of Bitcoin's hash power that merge-mines the chain. With a small share, the chain is exposed to reorganization by Bitcoin miners who do not.
-    \item \textbf{Side channels.} Security at spend time assumes the ML-DSA and SLH-DSA implementations do not leak key material.
-    \item \textbf{The wallet's root is an elliptic-curve key.} Post-quantum keys are derived from the BIP~32 master private key. Hardened derivation protects them from every extended public key below a hardened step, but not from the master extended public key: an adversary who has it can compute the master private key and with it every post-quantum key of the wallet. Bitcoin Core's public descriptors contain that key, so they must not be given to anyone, a watching wallet included. Deriving the keys from the seed by hashing alone would remove this dependency, at the price of leaving BIP~32.
-    \item \textbf{Algorithm strength is not system strength.} The security category of a signature algorithm says nothing about the hash commitments, the seed, key derivation, the consensus code or the implementation around it. The claims of this paper are claims about a design; they are not a proof of the protocol and not an audit of the code.
+    \item \textbf{Post-quantum security.} An output held by an ML-DSA-65 key is as secure as the Module-LWE and Module-SIS problems named in FIPS~204, and as SHAKE-256 (Section~\ref{sec:lattice} covers recent results on Module-LWE). An output held by an SLH-DSA-SHA2-128s key is as secure as SHA-256. In both cases the output commitments also depend on the preimage and collision resistance of SHA-256.
+    \item \textbf{Snapshot integrity} depends on SHA-256 and on the committed hash being correct, which every Bitcoin Core node can check for itself.
+    \item \textbf{Replay} is ruled out by construction for every spend that needs a signature, as long as the fork identifier is not zero (Section~\ref{sec:replay}).
+    \item \textbf{Proof of work} is as strong as the share of Bitcoin's hash power that merge-mines the chain. If that share is small, Bitcoin miners who do not take part could reorganize the chain.
+    \item \textbf{Side channels.} Security at spend time assumes that the ML-DSA and SLH-DSA implementations do not leak key material.
+    \item \textbf{The wallet's root is an elliptic-curve key.} Post-quantum keys are derived from the BIP~32 master private key. Hardened derivation protects them from every extended public key below a hardened step. It does not protect them from the master extended public key. An attacker who has that key can compute the master private key, and with it every post-quantum key of the wallet. Bitcoin Core's public descriptors contain that key, so they must not be given to anyone, a watching wallet included. Deriving the keys from the seed by hashing alone would remove this dependency, at the price of leaving BIP~32.
+    \item \textbf{Scope of these claims.} The security category of a signature algorithm says nothing about the hash commitments, the seed, key derivation, the consensus code or the implementation around it. The claims of this paper are claims about a design. They are not a proof of the protocol and not an audit of the code.
 \end{itemize}
 
 \subsection{Recent Lattice Cryptanalysis}
 \label{sec:lattice}
 
-Shortly before this paper was written, Anthropic released four papers on lattice problems, with machine-checked proofs, whose results it attributes to an internal research model~\cite{anthropiclattice}. The most prominent is a quantum algorithm that solves search Module-LWE in quasi-polynomial time for every fixed rank as the degree of the ring grows. Module-LWE is the problem ML-DSA rests on, so the result needs an answer here.
+Shortly before this paper was written, Anthropic released four papers on lattice problems, with machine-checked proofs. It attributes the results to an internal research model~\cite{anthropiclattice}. The most prominent result is a quantum algorithm that solves search Module-LWE in quasi-polynomial time, for every fixed rank, as the degree of the ring grows. ML-DSA rests on Module-LWE, so the result needs an answer here.
 
-At the time of publication it does not change the security of ML-DSA-65, for reasons its authors and its reviewers both give:
+At the time of publication it does not change the security of ML-DSA-65. Its authors and its reviewers both give the reasons:
 
 \begin{itemize}[nosep]
-    \item \textbf{It is asymptotic in the wrong parameter.} The speedup appears as the ring degree $n$ grows with the rank held fixed. ML-DSA fixes $n = 256$ in every parameter set and reaches higher security by raising the rank; ML-DSA-65 uses rank $(6,5)$. Anthropic states that the algorithms are not practical for the parameter sets of ML-KEM and ML-DSA.
-    \item \textbf{It is slower than what was already known.} The Cryptography Incident Review Group, 21 cryptographers who assessed the work independently, reports that against the NIST standards the new algorithm needs vastly more computation than the best earlier attacks, which were already far out of reach: even $2^{1000}$ quantum operations would be far below its cost for the smallest parameter sets, under assumptions favourable to the attacker~\cite{cirg}.
-    \item \textbf{It needs a large quantum computer and has no classical counterpart.} The same assessment records that no improvement was found in classical attacks on any mainstream lattice system, nor in quantum attacks on unstructured lattices.
-    \item \textbf{A later statement concerns something else.} The weaknesses that Anthropic and OpenAI disclosed to the United States government in December 2026 are, by their own statement, unrelated to the lattice papers and do not affect NIST's post-quantum standards~\cite{jointstatement}.
+    \item \textbf{It speeds up the wrong parameter.} The speedup appears as the ring degree $n$ grows while the rank stays fixed. ML-DSA fixes $n = 256$ in every parameter set and reaches higher security by raising the rank. ML-DSA-65 uses rank $(6,5)$. Anthropic states that the algorithms are not practical for the parameter sets of ML-KEM and ML-DSA.
+    \item \textbf{It is slower than what was already known.} The Cryptography Incident Review Group, 21 cryptographers who assessed the work independently, reports that against the NIST standards the new algorithm needs vastly more computation than the best earlier attacks, which were already far out of reach. Even $2^{1000}$ quantum operations would be far below its cost for the smallest parameter sets, under assumptions that favour the attacker~\cite{cirg}.
+    \item \textbf{It needs a large quantum computer and has no classical counterpart.} The same assessment found no improvement in classical attacks on any mainstream lattice system, and none in quantum attacks on unstructured lattices.
+    \item \textbf{A later statement concerns something else.} In December 2026 Anthropic and OpenAI disclosed weaknesses to the United States government. By their own statement, these are unrelated to the lattice papers and do not affect NIST's post-quantum standards~\cite{jointstatement}.
 \end{itemize}
 
-The result is still a signal and is treated as one. The reviewers expect the attack to be improved, and they recommend what this chain already does: keep migrating, combine schemes built on different mathematical foundations, and build systems in which a scheme can be replaced quickly. The papers have not been through peer review, and their significance may move in either direction.
+We still treat the result as a warning. The reviewers expect the attack to be improved. They recommend what this chain already does: keep migrating, combine schemes built on different mathematical foundations, and build systems in which a scheme can be replaced quickly. The papers have not been through peer review, and their significance may move in either direction.
 
-If the assessment of ML-DSA changes, the protocol has three answers, in increasing order of effort, and none needs a new address format:
+If the assessment of ML-DSA changes, the protocol has three answers. They are listed in order of increasing effort, and none needs a new address format:
 
 \begin{enumerate}[nosep]
-    \item \textbf{Use SLH-DSA.} It is accepted today in the same outputs, and its security rests on SHA-256 alone, which lattice cryptanalysis does not touch. A holder who does not want to depend on lattices can choose it now, or require both algorithms in a version~4 script.
-    \item \textbf{Retire ML-DSA as elliptic-curve signatures are retired.} An output commits to the hash of a public key, so an unspent output whose key was never revealed gives a lattice attack nothing to work on. A sunset height for ML-DSA signatures, like phase~B for ECDSA and Schnorr, would be a rule of the same kind, and holders would move to SLH-DSA keys before it. As with phase~B, keys that were already revealed, including the keys of every script that has been spent from, would be exposed in the meantime.
-    \item \textbf{Add an algorithm.} The algorithm is selected by the size of the revealed public key, so a further one, with larger lattice parameters or of another family, is a new key size and not a new output type.
+    \item \textbf{Use SLH-DSA.} It is accepted today in the same outputs. Its security rests on SHA-256 alone, which lattice cryptanalysis does not touch. A holder who does not want to depend on lattices can choose it now, or require both algorithms in a version~4 script.
+    \item \textbf{Retire ML-DSA the way elliptic-curve signatures are retired.} An output commits to the hash of a public key. An unspent output whose key was never revealed therefore gives a lattice attack nothing to work on. A sunset height for ML-DSA signatures, like phase~B for ECDSA and Schnorr, would be a rule of the same kind, and holders would move to SLH-DSA keys before it. As with phase~B, keys that were already revealed would be exposed in the meantime. That includes the keys of every script that has been spent from.
+    \item \textbf{Add an algorithm.} The algorithm is selected by the size of the revealed public key. A further algorithm, with larger lattice parameters or from another family, is therefore a new key size and not a new output type.
 \end{enumerate}
 
-Of these, only the first exists in the implementation. The second and third are consensus changes that would have to be specified, reviewed and activated.
+Only the first of these exists in the implementation. The second and third are consensus changes that would have to be specified, reviewed and activated.
 
 \section{Limitations and Open Work}
 \label{sec:launch}
 
 \begin{enumerate}[nosep]
-    \item \textbf{No network is defined.} Name, address prefix, message start, ports, seeds, the snapshot block, the fork identifier, the chain identifier, the witness discount and all activation heights are unset.
-    \item \textbf{Review.} The test results reported here are the authors' own and have not been reproduced by anyone else. The consensus changes have had no independent review, and the liboqs dependency that provides ML-DSA and SLH-DSA has not been audited for this use.
-    \item \textbf{Throughput and block size.} About 700 ML-DSA spends (480 SLH-DSA spends) per block without the witness discount; with it, capacity is bought with blocks of up to $N \times 4$~MB. The factor is unset.
-    \item \textbf{Header synchronization.} The memory bound of Bitcoin Core's header pre-synchronization was derived for 80-byte headers and has not been re-derived for headers carrying auxiliary proofs.
-    \item \textbf{Key derivation.} Derivation is hardened at every level, so there is no watch-only wallet that creates post-quantum addresses, and an encrypted wallet must be unlocked to create one. The BIP~85 application numbers are unregistered. liboqs offers no key generation from a seed; the seed is supplied through its randomness hook, which is process-wide. One lock covers that call, random key generation and signing, so that no other operation draws from a seed; this has not been reviewed independently, and that the same seed gives the same keys has been tested on one platform and one liboqs version only.
+    \item \textbf{No network is defined.} The name, address prefix, message start, ports, seeds, snapshot block, fork identifier, chain identifier, witness discount and all activation heights are unset.
+    \item \textbf{Review.} The test results reported here are our own, and nobody else has reproduced them. The consensus changes have had no independent review. The liboqs library that provides ML-DSA and SLH-DSA has not been audited for this use.
+    \item \textbf{Throughput and block size.} Without the witness discount, a block holds about 700 ML-DSA spends or 480 SLH-DSA spends. With it, more capacity is bought with blocks of up to $N \times 4$~MB. The factor is unset.
+    \item \textbf{Header synchronization.} Bitcoin Core limits the memory used while it pre-synchronizes headers. That limit was derived for 80-byte headers. It has not been derived again for headers that carry auxiliary proofs.
+    \item \textbf{Key derivation.} Derivation is hardened at every level. There is therefore no watch-only wallet that can create post-quantum addresses, and an encrypted wallet must be unlocked to create one. The BIP~85 application numbers are unregistered. liboqs offers no way to generate a key from a seed, so the seed is supplied through its randomness hook, which is shared by the whole process. One lock covers that call, random key generation and signing, so that no other operation draws from a seed. This has not been reviewed independently. That the same seed gives the same keys has been tested on one platform and one liboqs version only.
     \item \textbf{Descriptors and hardware wallets.} There is no descriptor for post-quantum outputs, so the wallet does not track version~4 outputs. The PSBT fields are proprietary and have no BIP. No hardware wallet implements the algorithms, the signature hash or the fields.
-    \item \textbf{Specification.} This paper describes the rules; it does not specify them byte for byte. The signature hash, the discount accounting and the difficulty arithmetic are defined by the code, and a second implementation could not be written from the paper alone.
+    \item \textbf{Specification.} This paper describes the rules. It does not specify them byte for byte. The signature hash, the discount accounting and the difficulty arithmetic are defined by the code, and a second implementation could not be written from the paper alone.
     \item \textbf{Addresses.} The network's address prefix must differ from Bitcoin's. Witness versions 3 and 4 have no spending rules on Bitcoin, so bitcoin sent there to an address of this chain could be taken by anyone.
-    \item \textbf{Claiming exposes keys to new software.} Claiming means giving Bitcoin private keys to this software. A cautious holder first moves their bitcoin to new keys on Bitcoin, after the snapshot block, so that the keys used here no longer control any bitcoin.
+    \item \textbf{Claiming exposes keys to new software.} To claim, a holder gives Bitcoin private keys to this software. A cautious holder first moves their bitcoin to new keys on Bitcoin, after the snapshot block. The keys used here then no longer control any bitcoin.
     \item \textbf{Rescue coverage.} Exposed keys, taproot outputs and bare public keys cannot be rescued after phase~B.
     \item \textbf{Statistics.} Per-block coin statistics do not account for the starting balances.
 \end{enumerate}
 
 \section{Conclusion}
 
-A chain that inherits Bitcoin's balances can specify the whole post-quantum migration instead of one part of it: where coins come from, how they are claimed without a claim being replayable against the original, what they move to, when elliptic-curve signatures end, what happens to coins that were not moved, and who secures the chain meanwhile. Each of these is implemented here and tested together on regtest. What remains is not engineering alone: independent review, the choice of parameters, and above all the decision whether such a chain should exist and when its sunset should take effect.
+A chain that starts from a copy of Bitcoin's balances can specify the whole post-quantum migration:
+
+\begin{itemize}[nosep]
+    \item where the coins come from;
+    \item how they are claimed without a claim being replayable against the original;
+    \item what they move to;
+    \item when elliptic-curve signatures end;
+    \item what happens to coins that were not moved;
+    \item and who secures the chain in the meantime.
+\end{itemize}
+
+Each of these is implemented here, and all of them have been tested together on regtest. Three things remain: independent review, the choice of parameters, and the decision whether such a chain should exist and when its sunset should take effect.
 
 \begin{thebibliography}{99}
 \bibitem{fips204} NIST, ``FIPS 204: Module-Lattice-Based Digital Signature Standard,'' 2024.
@@ -470,6 +549,7 @@ A chain that inherits Bitcoin's balances can specify the whole post-quantum migr
 \bibitem{jointstatement} Anthropic and OpenAI, ``Joint statement from Anthropic and OpenAI on recent advances in cryptography,'' 5 December 2026. \url{https://www.anthropic.com/news/joint-statement-cryptography}
 \bibitem{shrincs} J.~Nick, ``SHRINCS: 324-byte stateful post-quantum signatures with static backups,'' Delving Bitcoin, 11 December 2025. \url{https://delvingbitcoin.org/t/shrincs-324-byte-stateful-post-quantum-signatures-with-static-backups/2158}
 \bibitem{shrincsdraft} SHRINCS Working Group, ``SHRINCS: an efficient hash-based signature scheme for Bitcoin (first draft),'' bitcoin-dev mailing list, August 2026. \url{https://github.com/SHRINCS/shrincs-bip/blob/main/SHRINCS.md}
+\bibitem{shrincsbip} ``BIP 363: SHRINCS: a hash-based semi-stateful signature scheme,'' pull request 2407, bitcoin/bips, opened 10 December 2026. \url{https://github.com/bitcoin/bips/pull/2407}
 \bibitem{sp800208} D.~Cooper, D.~Apon, Q.~Dang, M.~Davidson, M.~Dworkin, C.~Miller, ``NIST SP 800-208: Recommendation for Stateful Hash-Based Signature Schemes,'' 2020.
 \bibitem{fips205} NIST, ``FIPS 205: Stateless Hash-Based Digital Signature Standard,'' 2024.
 \bibitem{bip141} E.~Lombrozo, J.~Lau, P.~Wuille, ``BIP 141: Segregated Witness (Consensus layer),'' 2015.
@@ -477,6 +557,7 @@ A chain that inherits Bitcoin's balances can specify the whole post-quantum migr
 \bibitem{bip341} P.~Wuille, J.~Nick, A.~Towns, ``BIP 341: Taproot: SegWit version 1 spending rules,'' 2020.
 \bibitem{bip342} P.~Wuille, J.~Nick, A.~Towns, ``BIP 342: Validation of Taproot Scripts,'' 2020.
 \bibitem{bip350} P.~Wuille, ``BIP 350: Bech32m format for v1+ witness addresses,'' 2020.
+\bibitem{bip360} H.~Beast, E.~Heilman, I.~Foxen Duke, ``BIP 360: Pay-to-Merkle-Root (P2MR),'' draft, version 0.13.0, 2026. \url{https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki}
 \bibitem{bip361} J.~Lopp, C.~Papathanasiou, I.~Smith, J.~Ross, S.~Vaile, P.-L.~Dallaire-Demers, ``BIP 361: Post Quantum Migration and Legacy Signature Sunset,'' 2026. \url{https://github.com/bitcoin/bips/pull/1895}
 \bibitem{shor} P.~W.~Shor, ``Polynomial-Time Algorithms for Prime Factorization and Discrete Logarithms on a Quantum Computer,'' \emph{SIAM J. Comput.}, vol.~26, no.~5, pp.~1484--1509, 1997.
 \bibitem{grover} L.~K.~Grover, ``A Fast Quantum Mechanical Algorithm for Database Search,'' \emph{Proc.~28th ACM STOC}, pp.~212--219, 1996.
